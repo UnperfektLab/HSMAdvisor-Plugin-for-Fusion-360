@@ -655,6 +655,14 @@ static void setMm(json& record, const char* name, const char* flag, double mm)
     record[flag] = "1";
 }
 
+// A length in the given unit system: millimetres (flag "1") or inches (flag "0").
+static void setLen(json& record, const char* name, const char* flag, double mm, bool metric)
+{
+    if (metric) { setMm(record, name, flag, mm); return; }
+    record[name] = numToStr(mm / 25.4, 6);
+    record[flag] = "0";
+}
+
 // HSMAdvisor's thread-form name for a tap.
 static std::string tapThreadForm(const std::string& description, bool toolUnitMetric)
 {
@@ -688,18 +696,15 @@ static json toolGeometry(const HsmRequest& r)
     if (!desc.empty() || !pid.empty()) tool["comment"] = desc.empty() ? pid : desc;
     if (!pid.empty()) tool["supplier_pid"] = pid;
 
+    const bool tm = r.toolMetric;
     if ((has & G_Flutes) && r.flutes > 0) tool["Flute_N"] = std::to_string(r.flutes);
-    if ((has & G_FluteLen) && r.fluteLength > 0) setMm(tool, "Flute_Len", "flute_len_mm", r.fluteLength);
-    if ((has & G_ShoulderLen) && r.shoulderLength > 0) setMm(tool, "Shoulder_Len", "shoulder_len_mm", r.shoulderLength);
-    if ((has & G_ShoulderDia) && r.shoulderDiameter > 0) setMm(tool, "Shoulder_Dia", "Shoulder_Dia_mm", r.shoulderDiameter);
+    if ((has & G_FluteLen) && r.fluteLength > 0) setLen(tool, "Flute_Len", "flute_len_mm", r.fluteLength, tm);
+    if ((has & G_ShoulderLen) && r.shoulderLength > 0) setLen(tool, "Shoulder_Len", "shoulder_len_mm", r.shoulderLength, tm);
+    if ((has & G_ShoulderDia) && r.shoulderDiameter > 0) setLen(tool, "Shoulder_Dia", "Shoulder_Dia_mm", r.shoulderDiameter, tm);
     // Shank_Dia is shown as "holder size" on a boring head; it still takes Fusion's shaft diameter.
-    if ((has & G_Shank) && r.shaftDiameter > 0) setMm(tool, "Shank_Dia", "Shank_Dia_mm", r.shaftDiameter);
-    if ((has & G_Corner) && r.cornerRadius > 0) setMm(tool, "corner_rad", "corner_rad_mm", r.cornerRadius);
-    if ((has & G_Pitch) && r.threadPitch > 0)
-    {
-        tool["thread_pitch"] = numToStr(r.threadPitch, 4);
-        tool["thread_pitch_m"] = "1";
-    }
+    if ((has & G_Shank) && r.shaftDiameter > 0) setLen(tool, "Shank_Dia", "Shank_Dia_mm", r.shaftDiameter, tm);
+    if ((has & G_Corner) && r.cornerRadius > 0) setLen(tool, "corner_rad", "corner_rad_mm", r.cornerRadius, tm);
+    if ((has & G_Pitch) && r.threadPitch > 0) setLen(tool, "thread_pitch", "thread_pitch_m", r.threadPitch, tm);
     // For a metric tap, pre-select the thread standard
     if (tt == TT_Tap)
     {
@@ -733,8 +738,11 @@ static json toolGeometry(const HsmRequest& r)
     bool useTipDia = tt == TT_ChamferMill || tt == TT_VbitEngraver;
     // Pointed tools (V-bits) report a 0 tip diameter, which HSMAdvisor rejects: use a tiny one.
     double dia = useTipDia ? (r.tipDiameter > 0.001 ? r.tipDiameter : 0.001) : r.diameter;
-    setMm(tool, "diameter", "diameter_mm", dia);
-    if (has & G_TipDia) setMm(tool, "Tip_Diameter", "Tip_Diameter_mm", r.tipDiameter > 0 ? r.tipDiameter : r.diameter);
+    setLen(tool, "diameter", "diameter_mm", dia, tm);
+    if (has & G_TipDia) setLen(tool, "Tip_Diameter", "Tip_Diameter_mm", r.tipDiameter > 0 ? r.tipDiameter : r.diameter, tm);
+    for (const char* flag : { "diameter_mm", "Tip_Diameter_mm", "flute_len_mm", "shoulder_len_mm",
+                              "Shoulder_Dia_mm", "Shank_Dia_mm", "corner_rad_mm", "stickout_mm", "thread_pitch_m" })
+        if (!tool.contains(flag)) tool[flag] = tm ? "1" : "0";
     return tool;
 }
 
@@ -872,17 +880,23 @@ static KvMap processRequest(const HsmRequest& r, hsma_cancel* cancel)
     // 2. The cut. Stick-out is editable even for a library tool, so take Fusion's (body length):
     // deflection and rigidity then reflect the real setup. Skipped for types that don't take it.
     json cut = json::object();
+    const bool toolRecMetric = found ? jstr(tool, "diameter_mm") != "0" : r.toolMetric;
     if (r.stickout > 0 && (fieldsFor(mapToolType(r.toolType, r.strategy)) & G_Stickout))
-        setMm(tool, "stickout", "stickout_mm", r.stickout);
-    // The cut's diameter and stick-out win over the tool's, and an absent cut unit flag would turn
-    // the tool's millimetres into inches: send them on the cut too, with the tool's flags.
-    for (const char* name : { "diameter", "stickout" })
+        setLen(tool, "stickout", "stickout_mm", r.stickout, toolRecMetric);
+    // The cut's diameter and stick-out win over the tool's (they are what HSMAdvisor's Tool Data shows),
+    // and an absent cut unit flag would turn the tool's millimetres into inches: send them on the cut
+    // too, with the tool's values and flags. Re-applied after ConvertUnits so they stay in the tool's unit.
+    auto toolDimsToCut = [&]()
     {
-        std::string flag = std::string(name) + "_mm";
-        if (jstr(tool, name).empty()) continue;
-        cut[name] = jstr(tool, name);
-        cut[flag] = jstr(tool, flag.c_str()).empty() ? "0" : jstr(tool, flag.c_str());
-    }
+        for (const char* name : { "diameter", "stickout" })
+        {
+            std::string flag = std::string(name) + "_mm";
+            if (jstr(tool, name).empty()) continue;
+            cut[name] = jstr(tool, name);
+            cut[flag] = jstr(tool, flag.c_str()).empty() ? "0" : jstr(tool, flag.c_str());
+        }
+    };
+    toolDimsToCut();
     // The operation's engagement seeds HSMAdvisor's cut.
     if (r.docIn > 0) setMm(cut, "doc", "doc_mm", r.docIn);
     if (r.wocIn > 0) setMm(cut, "woc", "woc_mm", r.wocIn);
@@ -908,9 +922,9 @@ static KvMap processRequest(const HsmRequest& r, hsma_cancel* cancel)
     if (seeded.status == HSMA_OK && seeded.payload.contains("calculation") && seeded.payload["calculation"].is_object())
     {
         const json& c = seeded.payload["calculation"];
-        if (c.contains("tool") && c["tool"].is_object()) tool = c["tool"];
         if (c.contains("cut") && c["cut"].is_object()) cut = c["cut"];
     }
+    toolDimsToCut();
 
     // 3. The HSMAdvisor calculator, owned by Fusion's window.
     std::string prompt = "Select workpiece material and machine, then click OK to apply to Fusion.";
