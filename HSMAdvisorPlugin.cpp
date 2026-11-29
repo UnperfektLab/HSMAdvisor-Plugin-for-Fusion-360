@@ -952,12 +952,9 @@ static KvMap processRequest(const HsmRequest& r, hsma_cancel* cancel)
     json calculation = edited.payload["calculation"];
     if (calculation.contains("cut")) saveLastSettings(calculation["cut"]);
 
-    // 4. Always report millimetres: the add-in writes them back with mm unit tokens.
-    json convert = { { "calculation", calculation }, { "metric", true } };
-    HsmResult metric = hsmRequest("ConvertUnits", &convert, 0, cancel);
-    if (metric.status != HSMA_OK) return fail(metric);
-    json result = metric.payload.contains("calculation") ? metric.payload["calculation"] : json::object();
-    json resultCut = result.is_object() && result.contains("cut") ? result["cut"] : json::object();
+    // 4. Report the results exactly as HSMAdvisor returned them, each with its own unit flag.
+    json resultCut = calculation.is_object() && calculation.contains("cut") ? calculation["cut"] : json::object();
+    auto flag = [&](const char* name) { return jstr(resultCut, name) == "0" ? std::string("0") : std::string("1"); };
 
     out["status"] = "ok";
     out["error"] = "";
@@ -965,17 +962,13 @@ static KvMap processRequest(const HsmRequest& r, hsma_cancel* cancel)
     out["rpmPlunge"] = jstr(resultCut, "rpm_plunge");
     out["feedCut"] = jstr(resultCut, "feed");
     out["feedPlunge"] = jstr(resultCut, "feed_plunge");
+    out["feedMm"] = flag("feed_mm");
     out["doc"] = jstr(resultCut, "doc");
+    out["docMm"] = flag("doc_mm");
     out["woc"] = jstr(resultCut, "woc");
-    // ConvertUnits zeroes the peck, so take it from the EditCalculation cut and normalize to mm
-    {
-        json ec = calculation.is_object() && calculation.contains("cut") ? calculation["cut"] : json::object();
-        double peckMm = strtod(jstr(ec, "peck").c_str(), nullptr);
-        if (jstr(ec, "peck_mm") == "0") peckMm *= 25.4;
-        out["peck"] = numToStr(peckMm, 4);
-    }
-    out["sfm"] = jstr(resultCut, "sfm");
-    out["chipload"] = jstr(resultCut, "ipt");
+    out["wocMm"] = flag("woc_mm");
+    out["peck"] = jstr(resultCut, "peck");
+    out["peckMm"] = flag("peck_mm");
     out["rampAngleOut"] = jstr(resultCut, "ramp");
     out["circleComp"] = jstr(resultCut, "circle_comp");
 
@@ -1118,8 +1111,9 @@ struct PlanItem
     std::string category;    // rpm / feed / ad / ae -- for the persisted default
     std::string name;        // raw CAM parameter id (for old-value lookup + tooltip)
     std::string label;       // name shown in the table
-    std::string oldv, newv;  // current / proposed value (display units)
-    std::string oldExpr;     // current expression/variable (tooltip for the Old cell)
+    std::string oldv;        // current value, evaluated, in the same unit as newv
+    std::string newv;        // proposed value, in exactly the unit that will be written
+    std::string oldTip;      // tooltip for the Old cell: the raw expression/formula
     std::vector<PendingWrite> writes; // what to write if this row is checked
     bool defaultOn;          // initial checkbox state (from saved prefs)
 };
@@ -1192,6 +1186,33 @@ static void regenerateOperation(const Ptr<Operation>& op)
         cam->generateToolpath(op);
 }
 
+// A length (or feed) exactly as HSMAdvisor returned it: the value in its own unit plus whether
+// that unit is metric. Writes use the native token (mm/in, mmpm/inpm - verified against Fusion's
+// parser; "ipm" is NOT accepted) and Fusion converts. The preview (New column) shows the very same
+// number and unit that is written - no display conversion. toMm() is only for arithmetic.
+struct HsmQty
+{
+    double v = 0.0;
+    bool mm = true;
+    double toMm() const { return mm ? v : v * 25.4; } // lengths -> mm, feeds -> mm/min
+    std::string lenNum() const { return numToStr(v, mm ? 3 : 4); }
+    std::string feedNum() const { return numToStr(v, mm ? 1 : 3); }
+    std::string lenExpr() const { return lenNum() + (mm ? "mm" : "in"); }
+    std::string feedExpr() const { return feedNum() + (mm ? "mmpm" : "inpm"); }
+    std::string lenDisp() const { return lenNum() + (mm ? " mm" : " in"); }
+    std::string feedDisp() const { return feedNum() + (mm ? " mm/min" : " in/min"); }
+    // A value computed in mm, expressed back in this quantity's unit.
+    HsmQty sameUnitFromMm(double valueMm) const { return { mm ? valueMm : valueMm / 25.4, mm }; }
+};
+
+static HsmQty kvQty(const std::map<std::string, std::string>& out, const char* key, const char* flagKey)
+{
+    HsmQty q;
+    q.v = strtod(kvGet(out, key, "0").c_str(), nullptr);
+    q.mm = kvGet(out, flagKey, "1") != "0";
+    return q;
+}
+
 // Builds the results-table preview (parameter, old, new) and the list of parameter writes to apply later.
 static void planHostResult(const Ptr<Operation>& op, const std::map<std::string, std::string>& out)
 {
@@ -1201,11 +1222,11 @@ static void planHostResult(const Ptr<Operation>& op, const std::map<std::string,
     // SFM is returned by the host but intentionally not applied for now.
     int    rpm        = (int)strtod(kvGet(out, "rpm", "0").c_str(), nullptr);
     int    rpmPlunge  = (int)strtod(kvGet(out, "rpmPlunge", "0").c_str(), nullptr);
-    double feedCut    = strtod(kvGet(out, "feedCut", "0").c_str(), nullptr);
-    double feedPlunge = strtod(kvGet(out, "feedPlunge", "0").c_str(), nullptr);
-    double doc        = strtod(kvGet(out, "doc", "0").c_str(), nullptr);
-    double woc        = strtod(kvGet(out, "woc", "0").c_str(), nullptr);
-    double peck       = strtod(kvGet(out, "peck", "0").c_str(), nullptr);
+    HsmQty feedCut    = kvQty(out, "feedCut", "feedMm");
+    HsmQty feedPlunge = kvQty(out, "feedPlunge", "feedMm");
+    HsmQty doc        = kvQty(out, "doc", "docMm");
+    HsmQty woc        = kvQty(out, "woc", "wocMm");
+    HsmQty peck       = kvQty(out, "peck", "peckMm");
     double rampOut    = strtod(kvGet(out, "rampAngleOut", "0").c_str(), nullptr); // HSM ramp angle
     bool   circleRamp = kvGet(out, "circleComp", "0") == "1";
 
@@ -1216,9 +1237,9 @@ static void planHostResult(const Ptr<Operation>& op, const std::map<std::string,
         return;
     }
 
-    // Expressions to actually write (mm / rpm / mmpm unit tokens; Fusion converts them).
+    // Expressions to actually write, in HSMAdvisor's native units (Fusion converts them).
     std::string rpmExpr = numToStr((double)rpm, 0) + "rpm";
-    std::string cutExpr = numToStr(feedCut, 1) + "mmpm";
+    std::string cutExpr = feedCut.feedExpr();
 
     // If is drilling operations then set feed as plunge feed, otherwise set as cutting feed.
     bool isDrill = (toLower(op->strategy()) == "drill");
@@ -1227,21 +1248,14 @@ static void planHostResult(const Ptr<Operation>& op, const std::map<std::string,
     bool isChamfer = isChamferEngagement(op);
     const std::string feedParam = isDrill ? "tool_feedPlunge" : "tool_feedCutting";
 
-    bool metric = readBool(ops, "metric", true);
-    double disp = metric ? 1.0 : 1.0 / 25.4;
-    const char* lenUnit  = metric ? "mm" : "in";
-    const char* feedUnit = metric ? "mm/min" : "in/min";
-    int lenPrec  = metric ? 3 : 4;
-    int feedPrec = metric ? 1 : 2;
-    auto lenNew  = [&](double mm)   { return numToStr(mm * disp, lenPrec) + " " + lenUnit; };
 
     g_plan.clear();
     g_planNotes.clear();
     g_planOpName = op->name();
 
-    // Current value for the Old column: always the evaluated result value(), formatted in
-    // the document's display units (the raw expression/variable goes in the cell tooltip).
-    auto oldDisplay = [&](const std::string& category, const std::string& name) -> std::string
+    // Old column: the operation's current value, evaluated (a number, never a formula), in the SAME
+    // unit and precision as that row's New value so the two compare 1:1.
+    auto oldValue = [&](const std::string& category, const std::string& name, bool newMm) -> std::string
     {
         if (category == "rampType") return readChoice(ops, name, readExpr(ops, name));
         double val;
@@ -1249,22 +1263,24 @@ static void planHostResult(const Ptr<Operation>& op, const std::map<std::string,
         if (category == "rpm" || category == "plungeRpm") return numToStr(val, 0) + " rpm";
         if (category == "rampAngle") return numToStr(val, 3) + " deg"; // val already in degrees
         bool isFeed = (category == "feed" || category == "plungeFeed" || category == "ramp");
-        double display = isFeed ? (val * disp) : (val * 10.0 * disp);
-        return numToStr(display, isFeed ? feedPrec : lenPrec) + " " + (isFeed ? feedUnit : lenUnit);
+        double mmVal = isFeed ? val : val * 10.0;
+        HsmQty q{ newMm ? mmVal : mmVal / 25.4, newMm };
+        return isFeed ? q.feedDisp() : q.lenDisp();
     };
 
     // Adds a checkbox row to the plan. defaultOn comes from the saved per-category prefs.
-    // oldExpr keeps the raw expression/variable for the Old cell's tooltip.
+    // newMm: unit system of newDisplay (lengths/feeds); unit-less rows keep the default.
     auto add = [&](const std::string& category, const std::string& name,
-                   const std::string& newDisplay, std::vector<PendingWrite> writes, bool defaultOn)
+                   const std::string& newDisplay, std::vector<PendingWrite> writes, bool defaultOn,
+                   bool newMm = true)
     {
         PlanItem it;
         it.cbId = "hsm_row" + std::to_string(g_plan.size());
         it.category = category;
         it.name = name;
         it.label = friendlyParamName(name);
-        it.oldv = oldDisplay(category, name);
-        it.oldExpr = readExpr(ops, name);
+        it.oldv = oldValue(category, name, newMm);
+        it.oldTip = readExpr(ops, name);
         it.newv = newDisplay;
         it.writes = std::move(writes);
         it.defaultOn = defaultOn;
@@ -1275,7 +1291,7 @@ static void planHostResult(const Ptr<Operation>& op, const std::map<std::string,
         add("rpm", "tool_spindleSpeed", numToStr((double)rpm, 0) + " rpm",
             { { "tool_spindleSpeed", rpmExpr } }, g_apply.all || g_apply.rpm);
 
-    if (feedCut > 0.0 && !isTap && hasParam(ops, feedParam))
+    if (feedCut.v > 0.0 && !isTap && hasParam(ops, feedParam))
     {
         // The row shows the primary feed parameter; for milling the same value also goes
         // to entry/exit/transition.
@@ -1286,21 +1302,21 @@ static void planHostResult(const Ptr<Operation>& op, const std::map<std::string,
             for (const char* fn : { "tool_feedCutting", "tool_feedEntry",
                                     "tool_feedExit", "tool_feedTransition" })
                 w.push_back({ fn, cutExpr });
-        add("feed", feedParam, numToStr(feedCut * disp, feedPrec) + " " + feedUnit,
-            w, g_apply.all || g_apply.feed);
+        add("feed", feedParam, feedCut.feedDisp(),
+            w, g_apply.all || g_apply.feed, feedCut.mm);
     }
 
     // Plunge feed (HSMAdvisor FEED_Plunge) -> Fusion plunge & ramp feeds.
-    if (!isDrill && feedPlunge > 0.0)
+    if (!isDrill && feedPlunge.v > 0.0)
     {
-        std::string plungeExpr = numToStr(feedPlunge, 1) + "mmpm";
-        std::string plungeDisp = numToStr(feedPlunge * disp, feedPrec) + " " + feedUnit;
+        std::string plungeExpr = feedPlunge.feedExpr();
+        std::string plungeDisp = feedPlunge.feedDisp();
         if (hasParam(ops, "tool_feedPlunge"))
             add("plungeFeed", "tool_feedPlunge", plungeDisp,
-                { { "tool_feedPlunge", plungeExpr } }, g_apply.all || g_apply.plungeFeed);
+                { { "tool_feedPlunge", plungeExpr } }, g_apply.all || g_apply.plungeFeed, feedPlunge.mm);
         if (hasParam(ops, "tool_feedRamp"))
             add("ramp", "tool_feedRamp", plungeDisp,
-                { { "tool_feedRamp", plungeExpr } }, g_apply.all || g_apply.ramp);
+                { { "tool_feedRamp", plungeExpr } }, g_apply.all || g_apply.ramp, feedPlunge.mm);
     }
 
     // Plunge RPM (HSMAdvisor RPM_Plunge -> Fusion ramp spindle speed).
@@ -1324,10 +1340,10 @@ static void planHostResult(const Ptr<Operation>& op, const std::map<std::string,
     // chamferWidth.
     if (isDrill)
     {
-        if (peck > 0.0 && !isTap)
+        if (peck.v > 0.0 && !isTap)
         {
             if (hasParam(ops, "peckingDepth"))
-                add("ad", "peckingDepth", lenNew(peck), { { "peckingDepth", numToStr(peck, 3) + "mm" } }, g_apply.all || g_apply.ad);
+                add("ad", "peckingDepth", peck.lenDisp(), { { "peckingDepth", peck.lenExpr() } }, g_apply.all || g_apply.ad, peck.mm);
             else
                 g_planNotes.push_back(friendlyParamName("peckingDepth") + " not set");
         }
@@ -1338,39 +1354,41 @@ static void planHostResult(const Ptr<Operation>& op, const std::map<std::string,
         // chamferTipOffset = DOC - chamferWidth / tan(flank angle). effWidth is the width
         // that will be in effect (the new WOC if it is written, else the current width).
         double t = chamferTan(chamferHalfAngleDeg(op->tool() ? op->tool()->parameters() : nullptr));
-        double effWidth = (woc > 0.0) ? woc : readLenMm(ops, "chamferWidth", 0.0);
-        if (woc > 0.0)
+        double effWidth = (woc.v > 0.0) ? woc.toMm() : readLenMm(ops, "chamferWidth", 0.0);
+        if (woc.v > 0.0)
         {
             if (hasParam(ops, "chamferWidth"))
-                add("ae", "chamferWidth", lenNew(woc), { { "chamferWidth", numToStr(woc, 3) + "mm" } }, g_apply.all || g_apply.ae);
+                add("ae", "chamferWidth", woc.lenDisp(), { { "chamferWidth", woc.lenExpr() } }, g_apply.all || g_apply.ae, woc.mm);
             else
                 g_planNotes.push_back(friendlyParamName("chamferWidth") + " not set");
         }
-        if (doc > 0.0)
+        if (doc.v > 0.0)
         {
             if (hasParam(ops, "chamferTipOffset"))
             {
                 double depth = (t > 1e-9) ? effWidth / t : 0.0;
-                double tip = doc - depth;
-                add("ad", "chamferTipOffset", lenNew(tip), { { "chamferTipOffset", numToStr(tip, 3) + "mm" } }, g_apply.all || g_apply.ad);
+                double tipMm = doc.toMm() - depth;
+                HsmQty tip = doc.sameUnitFromMm(tipMm);
+                add("ad", "chamferTipOffset", tip.lenDisp(),
+                    { { "chamferTipOffset", tip.lenExpr() } }, g_apply.all || g_apply.ad, tip.mm);
             }
             else g_planNotes.push_back(friendlyParamName("chamferTipOffset") + " not set");
         }
     }
     else
     {
-        if (doc > 0.0)
+        if (doc.v > 0.0)
         {
             if (hasParam(ops, "maximumStepdown"))
-                add("ad", "maximumStepdown", lenNew(doc), { { "maximumStepdown", numToStr(doc, 3) + "mm" } }, g_apply.all || g_apply.ad);
+                add("ad", "maximumStepdown", doc.lenDisp(), { { "maximumStepdown", doc.lenExpr() } }, g_apply.all || g_apply.ad, doc.mm);
             else
                 g_planNotes.push_back("no depth param on this strategy");
         }
-        if (woc > 0.0)
+        if (woc.v > 0.0)
         {
             std::string wp = firstExistingName(ops, { "optimalLoad", "maximumStepover", "stepover" });
             if (!wp.empty())
-                add("ae", wp, lenNew(woc), { { wp, numToStr(woc, 3) + "mm" } }, g_apply.all || g_apply.ae);
+                add("ae", wp, woc.lenDisp(), { { wp, woc.lenExpr() } }, g_apply.all || g_apply.ae, woc.mm);
             else
                 g_planNotes.push_back("no radial param on this strategy");
         }
@@ -1566,7 +1584,7 @@ public:
                 if (cb) table->addCommandInput(cb, r, 0);
                 std::string pfx = "hsm_c" + std::to_string(i);
                 textCell(pfx + "n", it.label, r, 1, false, it.name);    // hover: raw id
-                textCell(pfx + "o", it.oldv, r, 2, false, it.oldExpr);  // hover: expression
+                textCell(pfx + "o", it.oldv, r, 2, false, it.oldTip);   // hover: expression
                 textCell(pfx + "w", it.newv, r, 3, false);
             }
         }
