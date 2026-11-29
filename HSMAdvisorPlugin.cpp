@@ -1732,7 +1732,10 @@ public:
         req.wocIn = wocIn;
         req.rampAngle = rampAngle;
         req.rampHelix = isHelixRamp;
-        req.metric = readBool(ops, "metric", true);
+        Ptr<Setup> setup = op->parentSetup();
+        Ptr<CAMParameters> setupParams = setup ? setup->parameters() : nullptr;
+        req.metric = hasParam(setupParams, "metric") ? readBool(setupParams, "metric", true)
+                                                     : readBool(ops, "metric", true);
         req.toolMetric = toolMetric;
         // Stopgap: pass no owner window so HSMAdvisor's dialog does not block Fusion.
         // When owned by Fusion's main window the dialog is modal and freezes Fusion; unowned it is
