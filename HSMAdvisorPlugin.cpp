@@ -129,6 +129,33 @@ static std::string readExpr(const Ptr<CAMParameters>& params, const std::string&
     return p ? p->expression() : std::string();
 }
 
+// Extra stick-out contributed by the holder.
+static const double kHolderNeckRatio = 1.05;
+static double holderNeckExtensionMm(const Ptr<Tool>& tool, double shankMm)
+{
+    if (!tool || shankMm <= 0.0) return 0.0;
+    json j = json::parse(tool->toJson(), nullptr, false);
+    if (j.is_discarded() || !j.contains("holder") || !j["holder"].is_object()) return 0.0;
+    const json& h = j["holder"];
+    auto num = [](const json& o, const char* key)
+    {
+        auto it = o.find(key);
+        return (it != o.end() && it->is_number()) ? it->get<double>() : 0.0;
+    };
+    
+    std::string unit = (h.contains("unit") && h["unit"].is_string()) ? h["unit"].get<std::string>() : "";
+    double scale = unit == "millimeters" ? 1.0 : unit == "inches" ? 25.4 : 0.0;
+    if (scale == 0.0 || !h.contains("segments") || !h["segments"].is_array()) return 0.0;
+    double limit = shankMm * kHolderNeckRatio, extra = 0.0;
+    for (const json& s : h["segments"])
+    {
+        double widest = (std::max)(num(s, "lower-diameter"), num(s, "upper-diameter")) * scale;
+        if (widest <= 0.0 || widest > limit) break;
+        extra += num(s, "height") * scale;
+    }
+    return extra;
+}
+
 // Flank half-angle (degrees, measured from the tool axis) used to convert a chamfer's
 // radial width to an axial depth.
 static double chamferHalfAngleDeg(const Ptr<CAMParameters>& toolParams)
@@ -1674,9 +1701,10 @@ public:
         double oal       = readLenMm(tp, "tool_overallLength", 0.0);
         double shaftDia  = readLenMm(tp, "tool_shaftDiameter", 0.0);
 
-        // Stick-out = the fusion tool body length.
+        // Stick-out = the Fusion tool body length + any holder neck no wider than the shank.
         double stickout = readLenMm(tp, "tool_bodyLength", 0.0);
-        if (stickout <= 0.0) stickout = oal;
+        if (stickout > 0.0) stickout += holderNeckExtensionMm(tool, shaftDia);
+        else stickout = oal;
 
         // Operation engagement (ad/ae) to seed HSMAdvisor
         Ptr<CAMParameters> ops = op->parameters();
