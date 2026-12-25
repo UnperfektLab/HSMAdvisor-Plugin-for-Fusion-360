@@ -466,6 +466,17 @@ struct HsmResult
     std::string code, message;
 };
 
+// A string field of a JSON record ("" when absent); numbers are returned as text.
+static std::string jstr(const json& o, const char* key)
+{
+    if (!o.is_object()) return "";
+    auto it = o.find(key);
+    if (it == o.end()) return "";
+    if (it->is_string()) return it->get<std::string>();
+    if (it->is_number()) return it->dump();
+    return "";
+}
+
 // One request to HSMAdvisor (blocking; worker thread only).
 static HsmResult hsmRequest(const char* type, const json* payload, long long ownerWindow, hsma_cancel* cancel)
 {
@@ -480,8 +491,8 @@ static HsmResult hsmRequest(const char* type, const json* payload, long long own
         json err = json::parse(e, nullptr, false);
         if (err.is_object())
         {
-            r.code = err.value("code", "");
-            r.message = err.value("message", "");
+            r.code = jstr(err, "code");
+            r.message = jstr(err, "message");
         }
     }
     g_hsma.free_memory(p);
@@ -513,17 +524,6 @@ static std::string friendlyError(const HsmResult& r)
         return "HSMAdvisor did not start in time. Please try again.";
     // version_too_old: the message names both versions and the download page
     return r.message.empty() ? "HSMAdvisor returned an error (" + r.code + ")." : r.message;
-}
-
-// A string field of a JSON record ("" when absent); numbers are returned as text.
-static std::string jstr(const json& o, const char* key)
-{
-    if (!o.is_object()) return "";
-    auto it = o.find(key);
-    if (it == o.end()) return "";
-    if (it->is_string()) return it->get<std::string>();
-    if (it->is_number()) return it->dump();
-    return "";
 }
 
 static std::string trimmed(const std::string& s)
@@ -1138,7 +1138,20 @@ static void runHsmAdvisorAsync(const HsmRequest& request)
     hsma_cancel* cancel = g_cancel;
     g_worker = std::thread([request, cancel]()
     {
-        g_pendingResponse = toKvText(processRequest(request, cancel));
+        KvMap out;
+        try // an exception escaping this thread would terminate Fusion
+        {
+            out = processRequest(request, cancel);
+        }
+        catch (const std::exception& e)
+        {
+            out = { { "status", "error" }, { "error", std::string("Unexpected error: ") + e.what() } };
+        }
+        catch (...)
+        {
+            out = { { "status", "error" }, { "error", "Unexpected error." } };
+        }
+        g_pendingResponse = toKvText(out);
         if (app && !g_stopping)
             app->fireCustomEvent(kHostDoneEventId, "");
     });
