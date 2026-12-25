@@ -42,8 +42,12 @@ Source: "{#DistDir}\resources\HSMAdvisorPlugin\*";  DestDir: "{app}\resources\HS
 Source: "{#DistDir}\README.md";                   DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#DistDir}\LICENSE";                     DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
-; Remove runtime files the plugin creates (settings.txt, apply_prefs.txt) and the
-; now-empty add-in folder on uninstall.
+; Obsolete files from earlier versions (apply_prefs.txt and settings.xml are migrated by the add-in).
+[InstallDelete]
+Type: files; Name: "{app}\HSMAdvisorPluginHost.exe"
+Type: files; Name: "{app}\dpi_mode.txt"
+
+; Remove the add-in folder, including the settings the add-in created, on uninstall.
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
 
