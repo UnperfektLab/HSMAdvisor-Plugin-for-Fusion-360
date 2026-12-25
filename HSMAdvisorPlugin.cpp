@@ -280,12 +280,10 @@ static const std::string& addinFolder()
     return dir;
 }
 
-// Which results the user wants written back. Persisted
-// between sessions in apply_prefs.txt.
+// Which results the user wants written back. Persisted between sessions in settings.txt
+// (apply_* keys; see loadApplyPrefs).
 struct ApplySel { bool all, ad, ae, rpm, feed, plungeRpm, plungeFeed, ramp, rampType, rampAngle; };
 static ApplySel g_apply = { true, true, true, true, true, true, true, true, true, true };
-
-static std::string prefsPath() { return addinFolder() + "\\apply_prefs.txt"; }
 
 // Parses key=value lines (ignoring CR and blank/keyless lines) into a map.
 static std::map<std::string, std::string> parseKvText(const std::string& text)
@@ -308,42 +306,6 @@ static std::string kvGet(const std::map<std::string, std::string>& m,
 {
     auto it = m.find(k);
     return (it == m.end()) ? def : it->second;
-}
-
-static void loadApplyPrefs()
-{
-    std::ifstream f(prefsPath().c_str(), std::ios::binary);
-    if (!f) return;
-    std::stringstream ss;
-    ss << f.rdbuf();
-    std::map<std::string, std::string> m = parseKvText(ss.str());
-    auto gb = [&](const char* k, bool d) { auto it = m.find(k); return it == m.end() ? d : (it->second == "1"); };
-    g_apply.all        = gb("all", true);
-    g_apply.ad         = gb("ad", true);
-    g_apply.ae         = gb("ae", true);
-    g_apply.rpm        = gb("rpm", true);
-    g_apply.feed       = gb("feed", true);
-    g_apply.plungeRpm  = gb("plungeRpm", true);
-    g_apply.plungeFeed = gb("plungeFeed", true);
-    g_apply.ramp       = gb("ramp", true);
-    g_apply.rampType   = gb("rampType", true);
-    g_apply.rampAngle  = gb("rampAngle", true);
-}
-
-static void saveApplyPrefs()
-{
-    std::ofstream f(prefsPath().c_str(), std::ios::binary);
-    if (!f) return;
-    f << "all=" << (g_apply.all ? 1 : 0) << "\n"
-      << "ad=" << (g_apply.ad ? 1 : 0) << "\n"
-      << "ae=" << (g_apply.ae ? 1 : 0) << "\n"
-      << "rpm=" << (g_apply.rpm ? 1 : 0) << "\n"
-      << "feed=" << (g_apply.feed ? 1 : 0) << "\n"
-      << "plungeRpm=" << (g_apply.plungeRpm ? 1 : 0) << "\n"
-      << "plungeFeed=" << (g_apply.plungeFeed ? 1 : 0) << "\n"
-      << "ramp=" << (g_apply.ramp ? 1 : 0) << "\n"
-      << "rampType=" << (g_apply.rampType ? 1 : 0) << "\n"
-      << "rampAngle=" << (g_apply.rampAngle ? 1 : 0) << "\n";
 }
 
 static const char* kHostDoneEventId = "HSMAdvisorHostDoneEvent";
@@ -830,7 +792,8 @@ static KvMap readSettings()
     return parseKvText(readFile(settingsPath()));
 }
 
-static void updateSettings(const KvMap& changes)
+// Returns whether the new file is in place (on failure the old one is left untouched).
+static bool updateSettings(const KvMap& changes)
 {
     std::lock_guard<std::mutex> guard(g_settingsLock);
     KvMap m = parseKvText(readFile(settingsPath()));
@@ -844,10 +807,14 @@ static void updateSettings(const KvMap& changes)
         std::ofstream f(tmp.c_str(), std::ios::binary | std::ios::trunc);
         for (const auto& kv : m) f << kv.first << "=" << kv.second << "\n";
         f.flush();
-        if (!f) { f.close(); DeleteFileA(tmp.c_str()); return; }
+        if (!f) { f.close(); DeleteFileA(tmp.c_str()); return false; }
     }
     if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
         DeleteFileA(tmp.c_str());
+        return false;
+    }
+    return true;
 }
 
 // Plugin options set in the Settings dialog (stored in settings.txt; absent keys = defaults).
@@ -872,6 +839,49 @@ static void saveOptions()
 {
     updateSettings({ { "holder_neck", g_options.holderNeck ? "1" : "0" },
                      { "holder_neck_pct", std::to_string(g_options.holderNeckPct) } });
+}
+
+// The apply window's per-category checkboxes, as apply_* keys in settings.txt.
+static bool saveApplyPrefs()
+{
+    auto b = [](bool v) { return std::string(v ? "1" : "0"); };
+    return updateSettings({ { "apply_all", b(g_apply.all) }, { "apply_ad", b(g_apply.ad) },
+                            { "apply_ae", b(g_apply.ae) }, { "apply_rpm", b(g_apply.rpm) },
+                            { "apply_feed", b(g_apply.feed) }, { "apply_plungeRpm", b(g_apply.plungeRpm) },
+                            { "apply_plungeFeed", b(g_apply.plungeFeed) }, { "apply_ramp", b(g_apply.ramp) },
+                            { "apply_rampType", b(g_apply.rampType) }, { "apply_rampAngle", b(g_apply.rampAngle) } });
+}
+
+// Earlier versions (up to 0.4.x) kept these in apply_prefs.txt with unprefixed keys.
+static void loadApplyPrefs()
+{
+    KvMap m = readSettings();
+    std::string prefix = "apply_";
+    const std::string oldPath = addinFolder() + "\\apply_prefs.txt";
+    bool fromOldFile = false;
+    if (m.find("apply_all") == m.end())
+    {
+        std::string old = readFile(oldPath);
+        if (!old.empty())
+        {
+            m = parseKvText(old);
+            prefix.clear();
+            fromOldFile = true;
+        }
+    }
+    auto gb = [&](const char* k, bool d) { auto it = m.find(prefix + k); return it == m.end() ? d : (it->second == "1"); };
+    g_apply.all        = gb("all", true);
+    g_apply.ad         = gb("ad", true);
+    g_apply.ae         = gb("ae", true);
+    g_apply.rpm        = gb("rpm", true);
+    g_apply.feed       = gb("feed", true);
+    g_apply.plungeRpm  = gb("plungeRpm", true);
+    g_apply.plungeFeed = gb("plungeFeed", true);
+    g_apply.ramp       = gb("ramp", true);
+    g_apply.rampType   = gb("rampType", true);
+    g_apply.rampAngle  = gb("rampAngle", true);
+    if (fromOldFile && saveApplyPrefs())
+        DeleteFileA(oldPath.c_str());
 }
 
 struct LastSettings
