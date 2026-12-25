@@ -280,6 +280,19 @@ static const std::string& addinFolder()
     return dir;
 }
 
+static std::wstring addinFolderW()
+{
+    wchar_t pathBuf[MAX_PATH] = {0};
+    HMODULE self = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCWSTR)&addinFolder, &self);
+    GetModuleFileNameW(self, pathBuf, MAX_PATH);
+    std::wstring full(pathBuf);
+    size_t slash = full.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? L"." : full.substr(0, slash);
+}
+
 // Which results the user wants written back. Persisted between sessions in settings.txt
 // (apply_* keys; see loadApplyPrefs).
 struct ApplySel { bool all, ad, ae, rpm, feed, plungeRpm, plungeFeed, ramp, rampType, rampAngle; };
@@ -1161,7 +1174,7 @@ static void runHsmAdvisorAsync(const HsmRequest& request)
 static void startHsmAdvisorClient()
 {
     g_stopping = false; // the add-in can be stopped and run again in one Fusion session
-    std::wstring bundled = utf8ToWide(addinFolder() + "\\HSMAdvisorIntegration.dll");
+    std::wstring bundled = addinFolderW() + L"\\HSMAdvisorIntegration.dll";
     g_hsmaLoad = hsma_load(&g_hsma, bundled.c_str());
     if (g_hsmaLoad != HSMA_LOAD_OK) return;
     g_client = g_hsma.client_create("HSMAdvisor Plugin for Fusion 360", pluginVersion().c_str());
@@ -1262,15 +1275,14 @@ static void maybeOfferUpdate(const std::map<std::string, std::string>& out)
         return;
     }
 
-    char tmp[MAX_PATH] = {0};
-    GetTempPathA(MAX_PATH, tmp);
-    std::string dest = std::string(tmp) + "HSMAdvisor-Plugin-Setup.exe";
+    wchar_t tmp[MAX_PATH] = {0};
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring dest = std::wstring(tmp) + L"HSMAdvisor-Plugin-Setup.exe";
 
-    HRESULT hr = URLDownloadToFileW(nullptr, utf8ToWide(url).c_str(),
-                                    utf8ToWide(dest).c_str(), 0, nullptr);
+    HRESULT hr = URLDownloadToFileW(nullptr, utf8ToWide(url).c_str(), dest.c_str(), 0, nullptr);
     if (SUCCEEDED(hr))
     {
-        ShellExecuteW(nullptr, L"open", utf8ToWide(dest).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ShellExecuteW(nullptr, L"open", dest.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         ui->messageBox(
             "The installer has started.\n\n"
             "Please CLOSE Fusion 360 so it can update the plugin, then restart Fusion.",
