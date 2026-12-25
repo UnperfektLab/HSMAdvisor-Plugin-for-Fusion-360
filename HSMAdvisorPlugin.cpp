@@ -130,8 +130,7 @@ static std::string readExpr(const Ptr<CAMParameters>& params, const std::string&
 }
 
 // Extra stick-out contributed by the holder.
-static const double kHolderNeckRatio = 1.05;
-static double holderNeckExtensionMm(const Ptr<Tool>& tool, double shankMm)
+static double holderNeckExtensionMm(const Ptr<Tool>& tool, double shankMm, double ratio)
 {
     if (!tool || shankMm <= 0.0) return 0.0;
     json j = json::parse(tool->toJson(), nullptr, false);
@@ -146,7 +145,7 @@ static double holderNeckExtensionMm(const Ptr<Tool>& tool, double shankMm)
     std::string unit = (h.contains("unit") && h["unit"].is_string()) ? h["unit"].get<std::string>() : "";
     double scale = unit == "millimeters" ? 1.0 : unit == "inches" ? 25.4 : 0.0;
     if (scale == 0.0 || !h.contains("segments") || !h["segments"].is_array()) return 0.0;
-    double limit = shankMm * kHolderNeckRatio, extra = 0.0;
+    double limit = shankMm * ratio, extra = 0.0;
     for (const json& s : h["segments"])
     {
         double widest = (std::max)(num(s, "lower-diameter"), num(s, "upper-diameter")) * scale;
@@ -813,10 +812,7 @@ static bool findLibraryTool(const HsmRequest& r, hsma_cancel* cancel, json& tool
 // Material / machine / productivity / HSM mode the user last chose, in the add-in folder.
 // Units are not remembered: the dialog follows the Fusion document's units.
 
-struct LastSettings
-{
-    std::string materialId, machineId, productivity, hss;
-};
+static std::mutex g_settingsLock;
 
 static std::string settingsPath() { return addinFolder() + "\\settings.txt"; }
 
@@ -827,6 +823,61 @@ static std::string readFile(const std::string& path)
     ss << f.rdbuf();
     return ss.str();
 }
+
+static KvMap readSettings()
+{
+    std::lock_guard<std::mutex> guard(g_settingsLock);
+    return parseKvText(readFile(settingsPath()));
+}
+
+static void updateSettings(const KvMap& changes)
+{
+    std::lock_guard<std::mutex> guard(g_settingsLock);
+    KvMap m = parseKvText(readFile(settingsPath()));
+    for (const auto& c : changes)
+    {
+        if (c.second.empty()) m.erase(c.first);
+        else m[c.first] = c.second;
+    }
+    const std::string path = settingsPath(), tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp.c_str(), std::ios::binary | std::ios::trunc);
+        for (const auto& kv : m) f << kv.first << "=" << kv.second << "\n";
+        f.flush();
+        if (!f) { f.close(); DeleteFileA(tmp.c_str()); return; }
+    }
+    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        DeleteFileA(tmp.c_str());
+}
+
+// Plugin options set in the Settings dialog (stored in settings.txt; absent keys = defaults).
+struct PluginOptions
+{
+    bool holderNeck = true;  // add a slim holder neck to the stick-out
+    int holderNeckPct = 105; // a holder segment counts while its widest diameter <= this % of the shank
+};
+static PluginOptions g_options;
+static const int kHolderNeckPctMin = 100, kHolderNeckPctMax = 200;
+
+static int clampHolderNeckPct(int pct) { return (std::min)((std::max)(pct, kHolderNeckPctMin), kHolderNeckPctMax); }
+
+static void loadOptions()
+{
+    KvMap m = readSettings();
+    g_options.holderNeck = kvGet(m, "holder_neck", "1") == "1";
+    g_options.holderNeckPct = clampHolderNeckPct(std::atoi(kvGet(m, "holder_neck_pct", "105").c_str()));
+}
+
+static void saveOptions()
+{
+    updateSettings({ { "holder_neck", g_options.holderNeck ? "1" : "0" },
+                     { "holder_neck_pct", std::to_string(g_options.holderNeckPct) } });
+}
+
+struct LastSettings
+{
+    std::string materialId, machineId, productivity, hss;
+};
 
 // <tag>value</tag> of the settings.xml earlier versions wrote.
 static std::string xmlTag(const std::string& text, const std::string& tag)
@@ -841,16 +892,13 @@ static std::string xmlTag(const std::string& text, const std::string& tag)
 static LastSettings loadLastSettings()
 {
     LastSettings s;
-    std::string text = readFile(settingsPath());
-    if (!text.empty())
-    {
-        KvMap m = parseKvText(text);
-        s.materialId = kvGet(m, "material_id", "");
-        s.machineId = kvGet(m, "machine_id", "");
-        s.productivity = kvGet(m, "productivity", "");
-        s.hss = kvGet(m, "hss", "");
+    KvMap m = readSettings();
+    s.materialId = kvGet(m, "material_id", "");
+    s.machineId = kvGet(m, "machine_id", "");
+    s.productivity = kvGet(m, "productivity", "");
+    s.hss = kvGet(m, "hss", "");
+    if (!s.materialId.empty() || !s.machineId.empty() || !s.productivity.empty() || !s.hss.empty())
         return s;
-    }
     std::string xml = readFile(addinFolder() + "\\settings.xml"); // written by versions up to 0.4
     if (!xml.empty())
     {
@@ -865,12 +913,10 @@ static LastSettings loadLastSettings()
 static void saveLastSettings(const json& cut)
 {
     std::string material = jstr(cut, "material_id");
-    std::ofstream f(settingsPath().c_str(), std::ios::binary);
-    if (!f) return;
-    if (!material.empty() && material != "0") f << "material_id=" << material << "\n";
-    if (!jstr(cut, "machine_id").empty()) f << "machine_id=" << jstr(cut, "machine_id") << "\n";
-    if (!jstr(cut, "productivity").empty()) f << "productivity=" << jstr(cut, "productivity") << "\n";
-    f << "hss=" << (jstr(cut, "high_speed_machining") == "1" ? "1" : "0") << "\n";
+    updateSettings({ { "material_id", (!material.empty() && material != "0") ? material : std::string() },
+                     { "machine_id", jstr(cut, "machine_id") },
+                     { "productivity", jstr(cut, "productivity") },
+                     { "hss", jstr(cut, "high_speed_machining") == "1" ? "1" : "0" } });
 }
 
 // ---- the request ---------------------------------------------------------------------------------
@@ -1701,10 +1747,12 @@ public:
         double oal       = readLenMm(tp, "tool_overallLength", 0.0);
         double shaftDia  = readLenMm(tp, "tool_shaftDiameter", 0.0);
 
-        // Stick-out = the Fusion tool body length + any holder neck no wider than the shank.
+        // Stick-out = the Fusion tool body length + any holder neck no wider than the shank
         double stickout = readLenMm(tp, "tool_bodyLength", 0.0);
-        if (stickout > 0.0) stickout += holderNeckExtensionMm(tool, shaftDia);
-        else stickout = oal;
+        if (stickout <= 0.0)
+            stickout = oal;
+        else if (g_options.holderNeck)
+            stickout += holderNeckExtensionMm(tool, shaftDia, g_options.holderNeckPct / 100.0);
 
         // Operation engagement (ad/ae) to seed HSMAdvisor
         Ptr<CAMParameters> ops = op->parameters();
@@ -1792,6 +1840,79 @@ public:
 
 static OnCommandCreatedHandler g_onCommandCreated;
 
+// ---- Settings dialog --------------------------------------------------------------------------
+
+static const char* kSettingsCmdId = "HSMAdvisorSettingsCmd";
+
+// OK: store the options.
+class SettingsExecuteHandler : public CommandEventHandler
+{
+public:
+    void notify(const Ptr<CommandEventArgs>& eventArgs) override
+    {
+        Ptr<Command> cmd = eventArgs ? eventArgs->command() : nullptr;
+        Ptr<CommandInputs> inputs = cmd ? cmd->commandInputs() : nullptr;
+        if (!inputs) return;
+        Ptr<BoolValueCommandInput> neck = inputs->itemById("opt_holder_neck");
+        Ptr<IntegerSpinnerCommandInput> pct = inputs->itemById("opt_holder_neck_pct");
+        if (neck) g_options.holderNeck = neck->value();
+        if (pct) g_options.holderNeckPct = clampHolderNeckPct(pct->value());
+        saveOptions();
+    }
+};
+static SettingsExecuteHandler g_onSettingsExecute;
+
+// Greys out the neck limit while the holder-neck option is off.
+class SettingsInputChangedHandler : public InputChangedEventHandler
+{
+public:
+    void notify(const Ptr<InputChangedEventArgs>& eventArgs) override
+    {
+        Ptr<CommandInput> changed = eventArgs ? eventArgs->input() : nullptr;
+        if (!changed || changed->id() != "opt_holder_neck") return;
+        Ptr<BoolValueCommandInput> neck = changed;
+        Ptr<CommandInputs> inputs = eventArgs->inputs();
+        Ptr<IntegerSpinnerCommandInput> pct = inputs ? inputs->itemById("opt_holder_neck_pct") : nullptr;
+        if (neck && pct) pct->isEnabled(neck->value());
+    }
+};
+static SettingsInputChangedHandler g_onSettingsInputChanged;
+
+class SettingsCreatedHandler : public CommandCreatedEventHandler
+{
+public:
+    void notify(const Ptr<CommandCreatedEventArgs>& eventArgs) override
+    {
+        Ptr<Command> cmd = eventArgs->command();
+        if (!cmd) return;
+        cmd->execute()->add(&g_onSettingsExecute);
+        cmd->inputChanged()->add(&g_onSettingsInputChanged);
+
+        Ptr<CommandInputs> inputs = cmd->commandInputs();
+        if (!inputs) return;
+        loadOptions(); // also picks up a hand-edited settings.txt
+
+        Ptr<GroupCommandInput> group = inputs->addGroupCommandInput("opt_grp_stickout", "Stick-out");
+        Ptr<CommandInputs> g = group ? group->children() : inputs;
+        if (!g) return;
+        Ptr<BoolValueCommandInput> neck = g->addBoolValueInput(
+            "opt_holder_neck", "Include slim holder neck", true, "", g_options.holderNeck);
+        if (neck)
+            neck->tooltip("Adds the holder segments next to the tool that are no wider than the limit "
+                          "(e.g. a threaded head on a neck of the same diameter) to the stick-out.");
+        Ptr<IntegerSpinnerCommandInput> pct = g->addIntegerSpinnerCommandInput(
+            "opt_holder_neck_pct", "Neck limit (% of shank dia.)", kHolderNeckPctMin, kHolderNeckPctMax, 1,
+            g_options.holderNeckPct);
+        if (pct)
+        {
+            pct->isEnabled(g_options.holderNeck);
+            pct->tooltip("A holder segment counts while its widest diameter is at most this percentage "
+                         "of the tool's shank diameter.");
+        }
+    }
+};
+static SettingsCreatedHandler g_onSettingsCreated;
+
 // The "Manage" panel is shared across the Milling, Turning,
 // Inspection and Utilities tabs of the Manufacture workspace.
 static const char* kPanelId = "CAMManagePanel";
@@ -1807,6 +1928,7 @@ extern "C" XI_EXPORT bool run(const char* context)
         return false;
 
     loadApplyPrefs();
+    loadOptions();
     startHsmAdvisorClient();
 
     // Custom event fired when HSMAdvisor has returned a result; its handler applies it
@@ -1848,6 +1970,15 @@ extern "C" XI_EXPORT bool run(const char* context)
     if (g_applyCmdDef)
         g_applyCmdDef->commandCreated()->add(&g_onApplyCreated);
 
+    // The plugin's Settings dialog.
+    Ptr<CommandDefinition> settingsDef = cmdDefs->itemById(kSettingsCmdId);
+    if (!settingsDef)
+        settingsDef = cmdDefs->addButtonDefinition(
+            kSettingsCmdId, "HSMAdvisor Plugin Settings", "Options of the HSMAdvisor Plugin.",
+            addinFolder() + "/resources/HSMAdvisorPlugin");
+    if (settingsDef)
+        settingsDef->commandCreated()->add(&g_onSettingsCreated);
+
     // Place the button in the Manage panel.
     Ptr<Workspaces> workspaces = ui->workspaces();
     Ptr<Workspace> camWs = workspaces ? workspaces->itemById("CAMEnvironment") : nullptr;
@@ -1860,6 +1991,15 @@ extern "C" XI_EXPORT bool run(const char* context)
             Ptr<ToolbarControls> controls = panel->controls();
             if (controls && !controls->itemById(kCmdId))
                 controls->addCommand(cmdDef);
+            if (controls && settingsDef && !controls->itemById(kSettingsCmdId))
+            {
+                Ptr<CommandControl> sc = controls->addCommand(settingsDef, kCmdId, false);
+                if (sc)
+                {
+                    sc->isPromotedByDefault(false);
+                    sc->isPromoted(false);
+                }
+            }
         }
     }
 
@@ -1882,6 +2022,9 @@ extern "C" XI_EXPORT bool stop(const char* context)
                 Ptr<ToolbarControl> ctrl = controls ? controls->itemById(kCmdId) : nullptr;
                 if (ctrl)
                     ctrl->deleteMe();
+                Ptr<ToolbarControl> settingsCtrl = controls ? controls->itemById(kSettingsCmdId) : nullptr;
+                if (settingsCtrl)
+                    settingsCtrl->deleteMe();
             }
         }
 
@@ -1893,6 +2036,9 @@ extern "C" XI_EXPORT bool stop(const char* context)
         if (applyDef)
             applyDef->deleteMe();
         g_applyCmdDef = nullptr;
+        Ptr<CommandDefinition> settingsDef = cmdDefs ? cmdDefs->itemById(kSettingsCmdId) : nullptr;
+        if (settingsDef)
+            settingsDef->deleteMe();
 
         ui = nullptr;
     }
