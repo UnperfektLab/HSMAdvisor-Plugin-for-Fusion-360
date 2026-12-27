@@ -16,22 +16,13 @@ x64/
 # ...but not the vendored HSMAdvisor integration client
 !third_party/hsmadvisor/x64/
 
-# Built artifacts (produced by build.ps1 into the add-in folder)
-HSMAdvisorPlugin.dll
-
-# Installer build output
-installer/Output/
+# Add-in folder and installer built by build.ps1
 dist/
+installer/Output/
 
 # Visual Studio user / cache files
 *.user
 .vs/
-
-# Runtime files generated in the add-in folder
-apply_prefs.txt
-dpi_mode.txt
-settings.xml
-settings.txt
 
 # OS
 Thumbs.db
