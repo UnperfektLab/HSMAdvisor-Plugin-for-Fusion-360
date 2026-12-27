@@ -97,7 +97,7 @@ are kept in `settings.txt` in the add-in folder.
 
 **Updates.** When a newer version is released, the plugin offers it once per session, **Yes**
 downloads the installer in your browser. Close Fusion and run it. The check can be turned off
-in Settings.
+in Settings, where **Check now** checks on demand.
 
 ## Troubleshooting
 

@@ -466,15 +466,20 @@ static std::string httpsGet(const wchar_t* host, const wchar_t* path)
     return body;
 }
 
-static void checkForUpdate()
+struct LatestRelease
 {
+    bool ok = false; // GitHub answered with a release
+    std::string tag, url;
+};
+
+static LatestRelease fetchLatestRelease()
+{
+    LatestRelease r;
     json release = json::parse(httpsGet(L"api.github.com",
         L"/repos/UnperfektLab/HSMAdvisor-Plugin-for-Fusion-360/releases/latest"), nullptr, false);
-    if (!release.is_object() || !release.contains("tag_name") || !release["tag_name"].is_string()) return;
-    std::string tag = release["tag_name"].get<std::string>();
-    if (compareVersions(tag, pluginVersion()) <= 0) return;
-
-    std::string url;
+    if (!release.is_object() || !release.contains("tag_name") || !release["tag_name"].is_string()) return r;
+    r.ok = true;
+    r.tag = release["tag_name"].get<std::string>();
     if (release.contains("assets") && release["assets"].is_array())
     {
         for (const json& asset : release["assets"])
@@ -483,13 +488,44 @@ static void checkForUpdate()
                 continue;
             std::string u = asset["browser_download_url"].get<std::string>();
             if (u.size() < 4 || toLower(u.substr(u.size() - 4)) != ".exe") continue;
-            url = u;
+            r.url = u;
             if (toLower(u).find("setup") != std::string::npos) break;
         }
     }
+    return r;
+}
+
+static void checkForUpdate()
+{
+    LatestRelease r = fetchLatestRelease();
+    if (!r.ok || compareVersions(r.tag, pluginVersion()) <= 0) return;
     std::lock_guard<std::mutex> guard(g_updateLock);
-    g_updateVersion = tag;
-    g_updateUrl = url;
+    g_updateVersion = r.tag;
+    g_updateUrl = r.url;
+}
+
+// "Check now" in Settings: checks on its own thread, the custom event shows the answer.
+static const char* kUpdateCheckedEventId = "HSMAdvisorUpdateCheckedEvent";
+static std::thread g_manualCheckThread;
+static std::atomic<bool> g_manualCheckBusy{ false };
+static LatestRelease g_manualCheckResult;
+
+static void startManualUpdateCheck()
+{
+    if (g_manualCheckBusy.exchange(true)) return;
+    if (g_manualCheckThread.joinable()) g_manualCheckThread.join();
+    g_manualCheckThread = std::thread([]()
+    {
+        LatestRelease r = fetchLatestRelease();
+        {
+            std::lock_guard<std::mutex> guard(g_updateLock);
+            g_manualCheckResult = r;
+        }
+        if (app && !g_stopping)
+            app->fireCustomEvent(kUpdateCheckedEventId, "");
+        else
+            g_manualCheckBusy = false;
+    });
 }
 
 // Starts the update check once per session, if enabled in Settings.
@@ -1184,6 +1220,8 @@ static void stopHsmAdvisorClient()
     if (g_cancel) g_hsma.cancel_signal(g_cancel);
     finishWorker();
     if (g_updateThread.joinable()) g_updateThread.join();
+    if (g_manualCheckThread.joinable()) g_manualCheckThread.join();
+    g_manualCheckBusy = false;
     if (g_client)
     {
         g_hsma.client_destroy(g_client);
@@ -1235,17 +1273,11 @@ static std::vector<PlanItem> g_plan;
 static std::vector<std::string> g_planNotes; // parameters that can't be set here
 static std::string g_planOpName;
 
-// If a newer release exists, offer to download it in the browser (once per session).
-static bool g_updateOffered = false;
-static void maybeOfferUpdate(const HsmOutcome& out)
-{
-    if (g_updateOffered) return;
-    const std::string& ver = out.updateVersion;
-    if (ver.empty()) return;
-    g_updateOffered = true; // ask at most once per session, whatever the answer
+static bool g_updateOffered = false; // the automatic offer comes at most once per session
 
-    const std::string& cur = out.currentVersion;
-    const std::string& url = out.updateUrl;
+static void offerUpdate(const std::string& cur, const std::string& ver, const std::string& url)
+{
+    g_updateOffered = true;
     const std::string relPage =
         "https://github.com/UnperfektLab/HSMAdvisor-Plugin-for-Fusion-360/releases/latest";
 
@@ -1262,6 +1294,37 @@ static void maybeOfferUpdate(const HsmOutcome& out)
 
     ShellExecuteW(nullptr, L"open", utf8ToWide(url.empty() ? relPage : url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
+
+static void maybeOfferUpdate(const HsmOutcome& out)
+{
+    if (g_updateOffered || out.updateVersion.empty()) return;
+    offerUpdate(out.currentVersion, out.updateVersion, out.updateUrl);
+}
+
+class UpdateCheckedHandler : public CustomEventHandler
+{
+public:
+    void notify(const Ptr<CustomEventArgs>& /*args*/) override
+    {
+        LatestRelease r;
+        {
+            std::lock_guard<std::mutex> guard(g_updateLock);
+            r = g_manualCheckResult;
+        }
+        g_manualCheckBusy = false;
+        if (!ui || g_stopping) return;
+        const std::string cur = pluginVersion();
+        if (!r.ok)
+            ui->messageBox("Could not check for updates. Check your internet connection and try again.",
+                           "HSMAdvisor Plugin update", OKButtonType, WarningIconType);
+        else if (compareVersions(r.tag, cur) > 0)
+            offerUpdate(cur, r.tag, r.url);
+        else
+            ui->messageBox("You have the latest version (" + cur + ").", "HSMAdvisor Plugin update",
+                           OKButtonType, InformationIconType);
+    }
+};
+static UpdateCheckedHandler g_onUpdateChecked;
 
 // Regenerates the toolpath for a single operation, so
 // the user doesn't have to regenerate by hand.
@@ -1822,14 +1885,20 @@ public:
 };
 static SettingsExecuteHandler g_onSettingsExecute;
 
-// Greys out the neck limit while the holder-neck option is off.
+// Greys out the neck limit while the holder-neck option is off; runs "Check now".
 class SettingsInputChangedHandler : public InputChangedEventHandler
 {
 public:
     void notify(const Ptr<InputChangedEventArgs>& eventArgs) override
     {
         Ptr<CommandInput> changed = eventArgs ? eventArgs->input() : nullptr;
-        if (!changed || changed->id() != "opt_holder_neck") return;
+        if (!changed) return;
+        if (changed->id() == "opt_check_now")
+        {
+            startManualUpdateCheck();
+            return;
+        }
+        if (changed->id() != "opt_holder_neck") return;
         Ptr<BoolValueCommandInput> neck = changed;
         Ptr<CommandInputs> inputs = eventArgs->inputs();
         Ptr<IntegerSpinnerCommandInput> pct = inputs ? inputs->itemById("opt_holder_neck_pct") : nullptr;
@@ -1877,6 +1946,12 @@ public:
             "opt_auto_update", "Check for updates automatically", true, "", g_autoUpdateCheck);
         if (autoUpd)
             autoUpd->tooltip("Once per Fusion session, on the first HSMAdvisor request, checks GitHub for a newer release.");
+        Ptr<BoolValueCommandInput> checkNow = u->addBoolValueInput("opt_check_now", "", false, "", false);
+        if (checkNow)
+        {
+            checkNow->text("Check now");
+            checkNow->tooltip("Checks GitHub for a newer release now.");
+        }
     }
 };
 static SettingsCreatedHandler g_onSettingsCreated;
@@ -1907,6 +1982,9 @@ extern "C" XI_EXPORT bool run(const char* context)
     Ptr<CustomEvent> notFound = app->registerCustomEvent(kToolNotFoundEventId);
     if (notFound)
         notFound->add(&g_onToolNotFound);
+    Ptr<CustomEvent> updChecked = app->registerCustomEvent(kUpdateCheckedEventId);
+    if (updChecked)
+        updChecked->add(&g_onUpdateChecked);
 
     Ptr<CommandDefinitions> cmdDefs = ui->commandDefinitions();
     if (!cmdDefs)
@@ -2017,6 +2095,7 @@ extern "C" XI_EXPORT bool stop(const char* context)
     {
         app->unregisterCustomEvent(kHostDoneEventId);
         app->unregisterCustomEvent(kToolNotFoundEventId);
+        app->unregisterCustomEvent(kUpdateCheckedEventId);
     }
 
     return true;
