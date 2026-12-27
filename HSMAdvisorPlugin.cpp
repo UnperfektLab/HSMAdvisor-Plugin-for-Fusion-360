@@ -295,8 +295,15 @@ static std::wstring addinFolderW()
 
 // Which results the user wants written back. Persisted between sessions in settings.txt
 // (apply_* keys; see loadApplyPrefs).
-struct ApplySel { bool all, ad, ae, rpm, feed, plungeRpm, plungeFeed, ramp, rampType, rampAngle; };
-static ApplySel g_apply = { true, true, true, true, true, true, true, true, true, true };
+static const char* const kApplyCategories[] = {
+    "rpm", "feed", "plungeFeed", "ramp", "plungeRpm", "rampType", "rampAngle", "ad", "ae" };
+static std::map<std::string, bool> g_apply; // category -> rows start checked (absent = true)
+
+static bool applyChecked(const std::string& category)
+{
+    auto it = g_apply.find(category);
+    return it == g_apply.end() || it->second;
+}
 
 // Parses key=value lines (ignoring CR and blank/keyless lines) into a map.
 static std::map<std::string, std::string> parseKvText(const std::string& text)
@@ -883,12 +890,10 @@ static void saveOptions()
 // The apply window's per-category checkboxes, as apply_* keys in settings.txt.
 static bool saveApplyPrefs()
 {
-    auto b = [](bool v) { return std::string(v ? "1" : "0"); };
-    return updateSettings({ { "apply_all", b(g_apply.all) }, { "apply_ad", b(g_apply.ad) },
-                            { "apply_ae", b(g_apply.ae) }, { "apply_rpm", b(g_apply.rpm) },
-                            { "apply_feed", b(g_apply.feed) }, { "apply_plungeRpm", b(g_apply.plungeRpm) },
-                            { "apply_plungeFeed", b(g_apply.plungeFeed) }, { "apply_ramp", b(g_apply.ramp) },
-                            { "apply_rampType", b(g_apply.rampType) }, { "apply_rampAngle", b(g_apply.rampAngle) } });
+    KvMap changes = { { "apply_all", "" } }; // drop the old master switch
+    for (const char* c : kApplyCategories)
+        changes[std::string("apply_") + c] = applyChecked(c) ? "1" : "0";
+    return updateSettings(changes);
 }
 
 // Earlier versions (up to 0.4.x) kept these in apply_prefs.txt with unprefixed keys.
@@ -898,7 +903,10 @@ static void loadApplyPrefs()
     std::string prefix = "apply_";
     const std::string oldPath = addinFolder() + "\\apply_prefs.txt";
     bool fromOldFile = false;
-    if (m.find("apply_all") == m.end())
+    bool inSettings = false;
+    for (const char* c : kApplyCategories)
+        inSettings = inSettings || m.count(prefix + c);
+    if (!inSettings)
     {
         std::string old = readFile(oldPath);
         if (!old.empty())
@@ -908,17 +916,12 @@ static void loadApplyPrefs()
             fromOldFile = true;
         }
     }
-    auto gb = [&](const char* k, bool d) { auto it = m.find(prefix + k); return it == m.end() ? d : (it->second == "1"); };
-    g_apply.all        = gb("all", true);
-    g_apply.ad         = gb("ad", true);
-    g_apply.ae         = gb("ae", true);
-    g_apply.rpm        = gb("rpm", true);
-    g_apply.feed       = gb("feed", true);
-    g_apply.plungeRpm  = gb("plungeRpm", true);
-    g_apply.plungeFeed = gb("plungeFeed", true);
-    g_apply.ramp       = gb("ramp", true);
-    g_apply.rampType   = gb("rampType", true);
-    g_apply.rampAngle  = gb("rampAngle", true);
+    g_apply.clear();
+    for (const char* c : kApplyCategories)
+    {
+        auto it = m.find(prefix + c);
+        if (it != m.end()) g_apply[c] = it->second == "1";
+    }
     if (fromOldFile && saveApplyPrefs())
         DeleteFileA(oldPath.c_str());
 }
@@ -1370,11 +1373,10 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
         return isFeed ? q.feedDisp() : q.lenDisp();
     };
 
-    // Adds a checkbox row to the plan. defaultOn comes from the saved per-category prefs.
+    // Adds a checkbox row to the plan, checked as the user last left its category.
     // newMm: unit system of newDisplay (lengths/feeds); unit-less rows keep the default.
     auto add = [&](const std::string& category, const std::string& name,
-                   const std::string& newDisplay, std::vector<PendingWrite> writes, bool defaultOn,
-                   bool newMm = true)
+                   const std::string& newDisplay, std::vector<PendingWrite> writes, bool newMm = true)
     {
         PlanItem it;
         it.cbId = "hsm_row" + std::to_string(g_plan.size());
@@ -1385,13 +1387,13 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
         it.oldTip = readExpr(ops, name);
         it.newv = newDisplay;
         it.writes = std::move(writes);
-        it.defaultOn = defaultOn;
+        it.defaultOn = applyChecked(category);
         g_plan.push_back(std::move(it));
     };
 
     if (rpm > 0 && hasParam(ops, "tool_spindleSpeed"))
         add("rpm", "tool_spindleSpeed", numToStr((double)rpm, 0) + " rpm",
-            { { "tool_spindleSpeed", rpmExpr } }, g_apply.all || g_apply.rpm);
+            { { "tool_spindleSpeed", rpmExpr } });
 
     if (feedCut.v > 0.0 && !isTap && hasParam(ops, feedParam))
     {
@@ -1405,7 +1407,7 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
                                     "tool_feedExit", "tool_feedTransition" })
                 w.push_back({ fn, cutExpr });
         add("feed", feedParam, feedCut.feedDisp(),
-            w, g_apply.all || g_apply.feed, feedCut.mm);
+            w, feedCut.mm);
     }
 
     // Plunge feed (HSMAdvisor FEED_Plunge) -> Fusion plunge & ramp feeds.
@@ -1415,10 +1417,10 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
         std::string plungeDisp = feedPlunge.feedDisp();
         if (hasParam(ops, "tool_feedPlunge"))
             add("plungeFeed", "tool_feedPlunge", plungeDisp,
-                { { "tool_feedPlunge", plungeExpr } }, g_apply.all || g_apply.plungeFeed, feedPlunge.mm);
+                { { "tool_feedPlunge", plungeExpr } }, feedPlunge.mm);
         if (hasParam(ops, "tool_feedRamp"))
             add("ramp", "tool_feedRamp", plungeDisp,
-                { { "tool_feedRamp", plungeExpr } }, g_apply.all || g_apply.ramp, feedPlunge.mm);
+                { { "tool_feedRamp", plungeExpr } }, feedPlunge.mm);
     }
 
     // Plunge RPM (HSMAdvisor RPM_Plunge -> Fusion ramp spindle speed).
@@ -1426,16 +1428,15 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
     {
         std::string rpmPlungeExpr = numToStr((double)rpmPlunge, 0);
         add("plungeRpm", "tool_rampSpindleSpeed", rpmPlungeExpr + " rpm",
-            { { "tool_rampSpindleSpeed", rpmPlungeExpr + "rpm" } }, g_apply.all || g_apply.plungeRpm);
+            { { "tool_rampSpindleSpeed", rpmPlungeExpr + "rpm" } });
     }
 
     // Switch the operation to a helix ramp and push HSMAdvisor's ramp angle (res.Ramp) into Fusion.
     if (circleRamp && hasParam(ops, "rampType"))
-        add("rampType", "rampType", "helix", { { "rampType", "helix" } },
-            g_apply.all || g_apply.rampType);
+        add("rampType", "rampType", "helix", { { "rampType", "helix" } });
     if (circleRamp && rampOut > 0.0 && hasParam(ops, "rampAngle"))
         add("rampAngle", "rampAngle", numToStr(rampOut, 3) + " deg",
-            { { "rampAngle", numToStr(rampOut, 3) + "deg" } }, g_apply.all || g_apply.rampAngle);
+            { { "rampAngle", numToStr(rampOut, 3) + "deg" } });
 
     // Depth of cut: milling -> maximumStepdown; drilling -> peckingDepth; chamfer ->
     // chamferTipOffset. Width of cut: milling -> optimalLoad/stepover; chamfer ->
@@ -1445,7 +1446,7 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
         if (peck.v > 0.0 && !isTap)
         {
             if (hasParam(ops, "peckingDepth"))
-                add("ad", "peckingDepth", peck.lenDisp(), { { "peckingDepth", peck.lenExpr() } }, g_apply.all || g_apply.ad, peck.mm);
+                add("ad", "peckingDepth", peck.lenDisp(), { { "peckingDepth", peck.lenExpr() } }, peck.mm);
             else
                 g_planNotes.push_back(friendlyParamName("peckingDepth") + " not set");
         }
@@ -1460,7 +1461,7 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
         if (woc.v > 0.0)
         {
             if (hasParam(ops, "chamferWidth"))
-                add("ae", "chamferWidth", woc.lenDisp(), { { "chamferWidth", woc.lenExpr() } }, g_apply.all || g_apply.ae, woc.mm);
+                add("ae", "chamferWidth", woc.lenDisp(), { { "chamferWidth", woc.lenExpr() } }, woc.mm);
             else
                 g_planNotes.push_back(friendlyParamName("chamferWidth") + " not set");
         }
@@ -1472,7 +1473,7 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
                 double tipMm = doc.toMm() - depth;
                 HsmQty tip = doc.sameUnitFromMm(tipMm);
                 add("ad", "chamferTipOffset", tip.lenDisp(),
-                    { { "chamferTipOffset", tip.lenExpr() } }, g_apply.all || g_apply.ad, tip.mm);
+                    { { "chamferTipOffset", tip.lenExpr() } }, tip.mm);
             }
             else g_planNotes.push_back(friendlyParamName("chamferTipOffset") + " not set");
         }
@@ -1482,7 +1483,7 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
         if (doc.v > 0.0)
         {
             if (hasParam(ops, "maximumStepdown"))
-                add("ad", "maximumStepdown", doc.lenDisp(), { { "maximumStepdown", doc.lenExpr() } }, g_apply.all || g_apply.ad, doc.mm);
+                add("ad", "maximumStepdown", doc.lenDisp(), { { "maximumStepdown", doc.lenExpr() } }, doc.mm);
             else
                 g_planNotes.push_back("no depth param on this strategy");
         }
@@ -1490,7 +1491,7 @@ static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
         {
             std::string wp = firstExistingName(ops, { "optimalLoad", "maximumStepover", "stepover" });
             if (!wp.empty())
-                add("ae", wp, woc.lenDisp(), { { wp, woc.lenExpr() } }, g_apply.all || g_apply.ae, woc.mm);
+                add("ae", wp, woc.lenDisp(), { { wp, woc.lenExpr() } }, woc.mm);
             else
                 g_planNotes.push_back("no radial param on this strategy");
         }
@@ -1581,23 +1582,13 @@ public:
             Ptr<BoolValueCommandInput> cb = inputs->itemById(item.cbId);
             bool on = cb ? cb->value() : item.defaultOn;
 
-            // Remember the choice per category so the next run defaults the same way.
-            if      (item.category == "rpm")        g_apply.rpm        = on;
-            else if (item.category == "plungeRpm")  g_apply.plungeRpm  = on;
-            else if (item.category == "feed")       g_apply.feed       = on;
-            else if (item.category == "plungeFeed") g_apply.plungeFeed = on;
-            else if (item.category == "ramp")       g_apply.ramp       = on;
-            else if (item.category == "rampType")   g_apply.rampType   = on;
-            else if (item.category == "rampAngle")  g_apply.rampAngle  = on;
-            else if (item.category == "ad")         g_apply.ad         = on;
-            else if (item.category == "ae")         g_apply.ae         = on;
+            g_apply[item.category] = on; // next run defaults the same way
 
             if (on && ops)
                 for (const PendingWrite& w : item.writes)
                     if (trySet(ops, w.name, w.expr) == SetResult::Failed)
                         failed.push_back(w.name);
         }
-        g_apply.all = false; // per-row checkboxes replace the old master switch
         saveApplyPrefs();
 
         if (!failed.empty())
