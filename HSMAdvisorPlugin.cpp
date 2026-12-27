@@ -9,7 +9,6 @@
 #include <Cam/CamAll.h>
 
 #include <windows.h>
-#include <urlmon.h>
 #include <shellapi.h>
 #include <winhttp.h>
 #include <string>
@@ -30,7 +29,6 @@
 #include <hsmadvisor/hsmadvisor_integration_loader.h>
 #include <nlohmann/json.hpp>
 
-#pragma comment(lib, "urlmon.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "winhttp.lib")
 
@@ -1235,7 +1233,7 @@ static std::vector<PlanItem> g_plan;
 static std::vector<std::string> g_planNotes; // parameters that can't be set here
 static std::string g_planOpName;
 
-// If the host reported a newer release, offer a one-click update (once per session).
+// If a newer release exists, offer to download it in the browser (once per session).
 static bool g_updateOffered = false;
 static void maybeOfferUpdate(const HsmOutcome& out)
 {
@@ -1254,36 +1252,13 @@ static void maybeOfferUpdate(const HsmOutcome& out)
     msg += "Available: " + ver + "\n\n";
     msg += url.empty()
         ? "Open the download page in your browser?"
-        : "Download and run the installer now?\nYou will need to close Fusion 360 for it to finish.";
+        : "Download the installer in your browser?\nThen close Fusion 360 and run the downloaded installer.";
 
     DialogResults ans = ui->messageBox(msg, "HSMAdvisor Plugin update",
                                        YesNoButtonType, QuestionIconType);
     if (ans != DialogYes) return;
 
-    if (url.empty())
-    {
-        ShellExecuteW(nullptr, L"open", utf8ToWide(relPage).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return;
-    }
-
-    wchar_t tmp[MAX_PATH] = {0};
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring dest = std::wstring(tmp) + L"HSMAdvisor-Plugin-Setup.exe";
-
-    HRESULT hr = URLDownloadToFileW(nullptr, utf8ToWide(url).c_str(), dest.c_str(), 0, nullptr);
-    if (SUCCEEDED(hr))
-    {
-        ShellExecuteW(nullptr, L"open", dest.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        ui->messageBox(
-            "The installer has started.\n\n"
-            "Please CLOSE Fusion 360 so it can update the plugin, then restart Fusion.",
-            "HSMAdvisor Plugin update");
-    }
-    else
-    {
-        // Download failed (offline, etc.) -> fall back to the release page.
-        ShellExecuteW(nullptr, L"open", utf8ToWide(relPage).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    }
+    ShellExecuteW(nullptr, L"open", utf8ToWide(url.empty() ? relPage : url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 // Regenerates the toolpath for a single operation, so
