@@ -90,13 +90,14 @@ Manage panel drop-down → **HSMAdvisor Plugin Settings**:
 - **Include slim holder neck** (on by default): adds the holder segments next to the tool that
   are no wider than **Neck limit** (100-200 % of the shank diameter, default 105 %) to the
   stick-out.
+- **Check for updates automatically** (on by default): see **Updates** below.
 
 All of the plugin's settings, including the last material, machine and apply-window choices,
 are kept in `settings.txt` in the add-in folder.
 
 **Updates.** When a newer version is released, the plugin offers it once per session, **Yes**
-downloads the installer in your browser. Close Fusion and run it. To turn the check off,
-create an empty `no_update_check.txt` in the add-in folder.
+downloads the installer in your browser. Close Fusion and run it. The check can be turned off
+in Settings.
 
 ## Troubleshooting
 

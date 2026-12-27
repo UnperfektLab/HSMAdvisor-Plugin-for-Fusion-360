@@ -413,6 +413,7 @@ static std::mutex g_updateLock;
 static std::string g_updateVersion, g_updateUrl; // set when a newer release exists
 static std::thread g_updateThread;
 static bool g_updateStarted = false;
+static std::atomic<bool> g_autoUpdateCheck{ true };
 
 static std::vector<int> parseVer(std::string s)
 {
@@ -491,13 +492,12 @@ static void checkForUpdate()
     g_updateUrl = url;
 }
 
-// Starts the update check once per session (skipped when no_update_check.txt exists).
+// Starts the update check once per session, if enabled in Settings.
 static void startUpdateCheck()
 {
     std::lock_guard<std::mutex> guard(g_updateLock);
-    if (g_updateStarted) return;
+    if (g_updateStarted || !g_autoUpdateCheck) return;
     g_updateStarted = true;
-    if (GetFileAttributesA((addinFolder() + "\\no_update_check.txt").c_str()) != INVALID_FILE_ATTRIBUTES) return;
     g_updateThread = std::thread(checkForUpdate);
 }
 
@@ -877,12 +877,14 @@ static void loadOptions()
     KvMap m = readSettings();
     g_options.holderNeck = kvGet(m, "holder_neck", "1") == "1";
     g_options.holderNeckPct = clampHolderNeckPct(std::atoi(kvGet(m, "holder_neck_pct", "105").c_str()));
+    g_autoUpdateCheck = kvGet(m, "auto_update_check", "1") == "1";
 }
 
 static void saveOptions()
 {
     updateSettings({ { "holder_neck", g_options.holderNeck ? "1" : "0" },
-                     { "holder_neck_pct", std::to_string(g_options.holderNeckPct) } });
+                     { "holder_neck_pct", std::to_string(g_options.holderNeckPct) },
+                     { "auto_update_check", g_autoUpdateCheck ? "1" : "0" } });
 }
 
 // The apply window's per-category checkboxes, as apply_* keys in settings.txt.
@@ -1813,6 +1815,8 @@ public:
         Ptr<IntegerSpinnerCommandInput> pct = inputs->itemById("opt_holder_neck_pct");
         if (neck) g_options.holderNeck = neck->value();
         if (pct) g_options.holderNeckPct = clampHolderNeckPct(pct->value());
+        Ptr<BoolValueCommandInput> autoUpd = inputs->itemById("opt_auto_update");
+        if (autoUpd) g_autoUpdateCheck = autoUpd->value();
         saveOptions();
     }
 };
@@ -1865,6 +1869,14 @@ public:
             pct->tooltip("A holder segment counts while its widest diameter is at most this percentage "
                          "of the tool's shank diameter.");
         }
+
+        Ptr<GroupCommandInput> updGroup = inputs->addGroupCommandInput("opt_grp_updates", "Updates");
+        Ptr<CommandInputs> u = updGroup ? updGroup->children() : inputs;
+        if (!u) return;
+        Ptr<BoolValueCommandInput> autoUpd = u->addBoolValueInput(
+            "opt_auto_update", "Check for updates automatically", true, "", g_autoUpdateCheck);
+        if (autoUpd)
+            autoUpd->tooltip("Once per Fusion session, on the first HSMAdvisor request, checks GitHub for a newer release.");
     }
 };
 static SettingsCreatedHandler g_onSettingsCreated;
