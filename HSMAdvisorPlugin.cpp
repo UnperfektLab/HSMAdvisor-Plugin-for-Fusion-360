@@ -325,9 +325,35 @@ static const char* kHostDoneEventId = "HSMAdvisorHostDoneEvent";
 
 typedef std::map<std::string, std::string> KvMap;
 
-// The result as key=value text (see planHostResult), produced on the worker thread and
-// consumed by the custom-event handler on the main thread. Only one request is in flight at a time.
-static std::string g_pendingResponse;
+// A length or feed as HSMAdvisor returned it: value + unit system. Written with its native token
+// (mm/in, mmpm/inpm; Fusion rejects "ipm"); toMm() is only for arithmetic.
+struct HsmQty
+{
+    double v = 0.0;
+    bool mm = true;
+    double toMm() const { return mm ? v : v * 25.4; } // lengths -> mm, feeds -> mm/min
+    std::string lenNum() const { return numToStr(v, mm ? 3 : 4); }
+    std::string feedNum() const { return numToStr(v, mm ? 1 : 3); }
+    std::string lenExpr() const { return lenNum() + (mm ? "mm" : "in"); }
+    std::string feedExpr() const { return feedNum() + (mm ? "mmpm" : "inpm"); }
+    std::string lenDisp() const { return lenNum() + (mm ? " mm" : " in"); }
+    std::string feedDisp() const { return feedNum() + (mm ? " mm/min" : " in/min"); }
+    HsmQty sameUnitFromMm(double valueMm) const { return { mm ? valueMm : valueMm / 25.4, mm }; }
+};
+
+// What a request produced; handed from the worker thread to the main thread under g_outcomeLock.
+struct HsmOutcome
+{
+    enum Status { Error, Cancel, Ok } status = Error;
+    std::string error;
+    int rpm = 0, rpmPlunge = 0;
+    HsmQty feedCut, feedPlunge, doc, woc, peck;
+    double rampAngle = 0.0; // degrees
+    bool circleRamp = false;
+    std::string updateVersion, currentVersion, updateUrl;
+};
+static std::mutex g_outcomeLock;
+static HsmOutcome g_outcome;
 
 // ---- HSMAdvisor integration client -------------------------------------------------------------
 // HSMAdvisor runs as its own process and serves integrations over a named pipe; its dialogs open
@@ -945,14 +971,13 @@ static void saveLastSettings(const json& cut)
 // ---- the request ---------------------------------------------------------------------------------
 
 // Seeds HSMAdvisor with the operation's tool and cut, lets the user edit it in the HSMAdvisor
-// calculator and returns the result (mm, mm/min) as the key=value map planHostResult consumes.
-static KvMap processRequest(const HsmRequest& r, hsma_cancel* cancel)
+// calculator and returns the result.
+static HsmOutcome processRequest(const HsmRequest& r, hsma_cancel* cancel)
 {
-    KvMap out;
-    out["status"] = "error";
+    HsmOutcome out;
     if (g_hsmaLoad != HSMA_LOAD_OK || !g_client)
     {
-        out["error"] = g_hsmaLoad == HSMA_LOAD_TOO_OLD
+        out.error = g_hsmaLoad == HSMA_LOAD_TOO_OLD
             ? "The HSMAdvisor integration component (HSMAdvisorIntegration.dll) is outdated. Update HSMAdvisor or reinstall the add-in."
             : "The HSMAdvisor integration component (HSMAdvisorIntegration.dll) is missing. Reinstall the add-in.";
         return out;
@@ -960,8 +985,8 @@ static KvMap processRequest(const HsmRequest& r, hsma_cancel* cancel)
     startUpdateCheck();
 
     auto fail = [&](const HsmResult& res) {
-        if (res.status == HSMA_CANCELLED) out["status"] = "cancel";
-        else out["error"] = friendlyError(res);
+        if (res.status == HSMA_CANCELLED) out.status = HsmOutcome::Cancel;
+        else out.error = friendlyError(res);
         return out;
     };
 
@@ -1046,7 +1071,7 @@ static KvMap processRequest(const HsmRequest& r, hsma_cancel* cancel)
         }
         if (g_stopping)
         {
-            out["status"] = "cancel";
+            out.status = HsmOutcome::Cancel;
             return out;
         }
     }
@@ -1056,7 +1081,7 @@ static KvMap processRequest(const HsmRequest& r, hsma_cancel* cancel)
     if (edited.status != HSMA_OK) return fail(edited);
     if (!edited.payload.contains("calculation") || !edited.payload["calculation"].is_object())
     {
-        out["error"] = "HSMAdvisor returned no calculation.";
+        out.error = "HSMAdvisor returned no calculation.";
         return out;
     }
     json calculation = edited.payload["calculation"];
@@ -1064,46 +1089,29 @@ static KvMap processRequest(const HsmRequest& r, hsma_cancel* cancel)
 
     // 4. Report the results exactly as HSMAdvisor returned them, each with its own unit flag.
     json resultCut = calculation.is_object() && calculation.contains("cut") ? calculation["cut"] : json::object();
-    auto flag = [&](const char* name) { return jstr(resultCut, name) == "0" ? std::string("0") : std::string("1"); };
+    auto num = [&](const char* key) { return strtod(jstr(resultCut, key).c_str(), nullptr); };
+    auto qty = [&](const char* key, const char* flag) { return HsmQty{ num(key), jstr(resultCut, flag) != "0" }; };
 
-    out["status"] = "ok";
-    out["error"] = "";
-    out["rpm"] = jstr(resultCut, "rpm");
-    out["rpmPlunge"] = jstr(resultCut, "rpm_plunge");
-    out["feedCut"] = jstr(resultCut, "feed");
-    out["feedPlunge"] = jstr(resultCut, "feed_plunge");
-    out["feedMm"] = flag("feed_mm");
-    out["doc"] = jstr(resultCut, "doc");
-    out["docMm"] = flag("doc_mm");
-    out["woc"] = jstr(resultCut, "woc");
-    out["wocMm"] = flag("woc_mm");
-    out["peck"] = jstr(resultCut, "peck");
-    out["peckMm"] = flag("peck_mm");
-    out["rampAngleOut"] = jstr(resultCut, "ramp");
-    out["circleComp"] = jstr(resultCut, "circle_comp");
+    out.status = HsmOutcome::Ok;
+    out.rpm = (int)num("rpm");
+    out.rpmPlunge = (int)num("rpm_plunge");
+    out.feedCut = qty("feed", "feed_mm");
+    out.feedPlunge = qty("feed_plunge", "feed_mm"); // no flag of its own
+    out.doc = qty("doc", "doc_mm");
+    out.woc = qty("woc", "woc_mm");
+    out.peck = qty("peck", "peck_mm");
+    out.rampAngle = num("ramp");
+    out.circleRamp = jstr(resultCut, "circle_comp") == "1";
 
     // Attach update info if a newer release was found by now.
     std::lock_guard<std::mutex> guard(g_updateLock);
     if (!g_updateVersion.empty())
     {
-        out["updateVersion"] = g_updateVersion;
-        out["currentVersion"] = pluginVersion();
-        if (!g_updateUrl.empty()) out["updateUrl"] = g_updateUrl;
+        out.updateVersion = g_updateVersion;
+        out.currentVersion = pluginVersion();
+        out.updateUrl = g_updateUrl;
     }
     return out;
-}
-
-static std::string toKvText(const KvMap& m)
-{
-    std::string text;
-    for (const auto& kv : m)
-    {
-        std::string v = kv.second;
-        std::replace(v.begin(), v.end(), '\r', ' ');
-        std::replace(v.begin(), v.end(), '\n', ' ');
-        text += kv.first + "=" + v + "\n";
-    }
-    return text;
 }
 
 // Fusion's main window, which owns the HSMAdvisor dialog so it stays in front of Fusion.
@@ -1151,20 +1159,25 @@ static void runHsmAdvisorAsync(const HsmRequest& request)
     hsma_cancel* cancel = g_cancel;
     g_worker = std::thread([request, cancel]()
     {
-        KvMap out;
+        HsmOutcome out;
         try // an exception escaping this thread would terminate Fusion
         {
             out = processRequest(request, cancel);
         }
         catch (const std::exception& e)
         {
-            out = { { "status", "error" }, { "error", std::string("Unexpected error: ") + e.what() } };
+            out = HsmOutcome();
+            out.error = std::string("Unexpected error: ") + e.what();
         }
         catch (...)
         {
-            out = { { "status", "error" }, { "error", "Unexpected error." } };
+            out = HsmOutcome();
+            out.error = "Unexpected error.";
         }
-        g_pendingResponse = toKvText(out);
+        {
+            std::lock_guard<std::mutex> guard(g_outcomeLock);
+            g_outcome = out;
+        }
         if (app && !g_stopping)
             app->fireCustomEvent(kHostDoneEventId, "");
     });
@@ -1221,7 +1234,7 @@ static Ptr<Operation> selectedOperation()
 // results dialog (all on the main thread).
 static bool g_hostBusy = false;
 static Ptr<Operation> g_pendingOp;
-static std::map<std::string, std::string> g_pendingResult; // last host result, for the results dialog
+static HsmOutcome g_pendingResult; // last result, for the results dialog
 static const char* kApplyCmdId = "HSMAdvisorApplyCmd";
 static Ptr<CommandDefinition> g_applyCmdDef;
 
@@ -1246,15 +1259,15 @@ static std::string g_planOpName;
 
 // If the host reported a newer release, offer a one-click update (once per session).
 static bool g_updateOffered = false;
-static void maybeOfferUpdate(const std::map<std::string, std::string>& out)
+static void maybeOfferUpdate(const HsmOutcome& out)
 {
     if (g_updateOffered) return;
-    std::string ver = kvGet(out, "updateVersion", "");
+    const std::string& ver = out.updateVersion;
     if (ver.empty()) return;
     g_updateOffered = true; // ask at most once per session, whatever the answer
 
-    std::string cur = kvGet(out, "currentVersion", "");
-    std::string url = kvGet(out, "updateUrl", "");
+    const std::string& cur = out.currentVersion;
+    const std::string& url = out.updateUrl;
     const std::string relPage =
         "https://github.com/UnperfektLab/HSMAdvisor-Plugin-for-Fusion-360/releases/latest";
 
@@ -1308,49 +1321,16 @@ static void regenerateOperation(const Ptr<Operation>& op)
         cam->generateToolpath(op);
 }
 
-// A length (or feed) exactly as HSMAdvisor returned it: the value in its own unit plus whether
-// that unit is metric. Writes use the native token (mm/in, mmpm/inpm - verified against Fusion's
-// parser; "ipm" is NOT accepted) and Fusion converts. The preview (New column) shows the very same
-// number and unit that is written - no display conversion. toMm() is only for arithmetic.
-struct HsmQty
-{
-    double v = 0.0;
-    bool mm = true;
-    double toMm() const { return mm ? v : v * 25.4; } // lengths -> mm, feeds -> mm/min
-    std::string lenNum() const { return numToStr(v, mm ? 3 : 4); }
-    std::string feedNum() const { return numToStr(v, mm ? 1 : 3); }
-    std::string lenExpr() const { return lenNum() + (mm ? "mm" : "in"); }
-    std::string feedExpr() const { return feedNum() + (mm ? "mmpm" : "inpm"); }
-    std::string lenDisp() const { return lenNum() + (mm ? " mm" : " in"); }
-    std::string feedDisp() const { return feedNum() + (mm ? " mm/min" : " in/min"); }
-    // A value computed in mm, expressed back in this quantity's unit.
-    HsmQty sameUnitFromMm(double valueMm) const { return { mm ? valueMm : valueMm / 25.4, mm }; }
-};
-
-static HsmQty kvQty(const std::map<std::string, std::string>& out, const char* key, const char* flagKey)
-{
-    HsmQty q;
-    q.v = strtod(kvGet(out, key, "0").c_str(), nullptr);
-    q.mm = kvGet(out, flagKey, "1") != "0";
-    return q;
-}
-
 // Builds the results-table preview (parameter, old, new) and the list of parameter writes to apply later.
-static void planHostResult(const Ptr<Operation>& op, const std::map<std::string, std::string>& out)
+static void planHostResult(const Ptr<Operation>& op, const HsmOutcome& out)
 {
     if (!op)
         return;
 
-    // SFM is returned by the host but intentionally not applied for now.
-    int    rpm        = (int)strtod(kvGet(out, "rpm", "0").c_str(), nullptr);
-    int    rpmPlunge  = (int)strtod(kvGet(out, "rpmPlunge", "0").c_str(), nullptr);
-    HsmQty feedCut    = kvQty(out, "feedCut", "feedMm");
-    HsmQty feedPlunge = kvQty(out, "feedPlunge", "feedMm");
-    HsmQty doc        = kvQty(out, "doc", "docMm");
-    HsmQty woc        = kvQty(out, "woc", "wocMm");
-    HsmQty peck       = kvQty(out, "peck", "peckMm");
-    double rampOut    = strtod(kvGet(out, "rampAngleOut", "0").c_str(), nullptr); // HSM ramp angle
-    bool   circleRamp = kvGet(out, "circleComp", "0") == "1";
+    const int rpm = out.rpm, rpmPlunge = out.rpmPlunge;
+    const HsmQty &feedCut = out.feedCut, &feedPlunge = out.feedPlunge, &doc = out.doc, &woc = out.woc, &peck = out.peck;
+    const double rampOut = out.rampAngle;
+    const bool circleRamp = out.circleRamp;
 
     Ptr<CAMParameters> ops = op->parameters();
     if (!ops)
@@ -1525,11 +1505,13 @@ class HostDoneHandler : public CustomEventHandler
 public:
     void notify(const Ptr<CustomEventArgs>& /*args*/) override
     {
-        std::map<std::string, std::string> out = parseKvText(g_pendingResponse);
-        g_pendingResponse.clear();
+        HsmOutcome out;
+        {
+            std::lock_guard<std::mutex> guard(g_outcomeLock);
+            out = g_outcome;
+        }
 
-        std::string status = kvGet(out, "status", "error");
-        if (status == "ok")
+        if (out.status == HsmOutcome::Ok)
         {
             g_pendingResult = out;
             planHostResult(g_pendingOp, out);
@@ -1544,15 +1526,15 @@ public:
                     ui->messageBox("HSMAdvisor returned no values that apply to this operation.",
                                    "HSMAdvisor Plugin");
                 g_pendingOp = nullptr;
-                g_pendingResult.clear();
+                g_pendingResult = HsmOutcome();
                 g_hostBusy = false;
             }
         }
         else
         {
-            if (status != "cancel")
+            if (out.status != HsmOutcome::Cancel)
                 ui->messageBox("HSMAdvisor did not return a result:\n" +
-                               kvGet(out, "error", "unknown error"), "HSMAdvisor Plugin");
+                               (out.error.empty() ? std::string("unknown error") : out.error), "HSMAdvisor Plugin");
             g_pendingOp = nullptr;
             g_hostBusy = false;
         }
@@ -1643,7 +1625,7 @@ public:
     void notify(const Ptr<CommandEventArgs>& /*args*/) override
     {
         g_pendingOp = nullptr;
-        g_pendingResult.clear();
+        g_pendingResult = HsmOutcome();
         g_plan.clear();
         g_planNotes.clear();
         g_planOpName.clear();
