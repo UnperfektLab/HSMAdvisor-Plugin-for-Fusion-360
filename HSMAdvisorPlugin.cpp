@@ -1117,31 +1117,6 @@ static HsmOutcome processRequest(const HsmRequest& r, hsma_cancel* cancel)
     return out;
 }
 
-// Fusion's main window, which owns the HSMAdvisor dialog so it stays in front of Fusion.
-static BOOL CALLBACK findTopLevelWindow(HWND hwnd, LPARAM param)
-{
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == GetCurrentProcessId() && IsWindowVisible(hwnd) && !GetWindow(hwnd, GW_OWNER))
-    {
-        *(HWND*)param = hwnd;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-static long long fusionMainWindow()
-{
-    HWND fg = GetForegroundWindow();
-    DWORD pid = 0;
-    if (fg) GetWindowThreadProcessId(fg, &pid);
-    if (fg && pid == GetCurrentProcessId())
-        return (long long)(INT_PTR)GetAncestor(fg, GA_ROOTOWNER);
-    HWND found = nullptr;
-    EnumWindows(findTopLevelWindow, (LPARAM)&found);
-    return (long long)(INT_PTR)found;
-}
-
 // Waits for the previous request's worker and releases its token (main thread).
 static void finishWorker()
 {
@@ -1821,9 +1796,7 @@ public:
         req.metric = hasParam(setupParams, "metric") ? readBool(setupParams, "metric", true)
                                                      : readBool(ops, "metric", true);
         req.toolMetric = toolMetric;
-        // Stopgap: pass no owner window so HSMAdvisor's dialog does not block Fusion.
-        // When owned by Fusion's main window the dialog is modal and freezes Fusion; unowned it is
-        // non-modal (Fusion stays usable) but can fall behind Fusion.
+        // Unowned: owned by Fusion the dialog is modal and freezes Fusion (fusionMainWindow(): git de4b2a5).
         req.ownerWindow = 0;
 
         g_pendingOp = op;
