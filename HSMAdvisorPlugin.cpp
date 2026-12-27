@@ -557,6 +557,9 @@ static std::string jstr(const json& o, const char* key)
     return "";
 }
 
+static std::mutex g_hsmVersionLock;
+static std::string g_hsmVersion; // for bug reports, empty until the first request
+
 // One request to HSMAdvisor (blocking; worker thread only).
 static HsmResult hsmRequest(const char* type, const json* payload, long long ownerWindow, hsma_cancel* cancel)
 {
@@ -577,6 +580,12 @@ static HsmResult hsmRequest(const char* type, const json* payload, long long own
     }
     g_hsma.free_memory(p);
     g_hsma.free_memory(e);
+    if (char* v = g_hsma.client_server_version(g_client))
+    {
+        std::lock_guard<std::mutex> guard(g_hsmVersionLock);
+        g_hsmVersion = v;
+        g_hsma.free_memory(v);
+    }
     if (r.status == HSMA_OK && !r.payload.is_object())
     {
         r.status = HSMA_ERROR;
@@ -1273,13 +1282,61 @@ static std::vector<PlanItem> g_plan;
 static std::vector<std::string> g_planNotes; // parameters that can't be set here
 static std::string g_planOpName;
 
+static const std::string kRepoUrl = "https://github.com/UnperfektLab/HSMAdvisor-Plugin-for-Fusion-360";
+
+static void openUrl(const std::string& url)
+{
+    ShellExecuteW(nullptr, L"open", utf8ToWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+static std::string urlEncode(const std::string& s)
+{
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s)
+    {
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+            out += (char)c;
+        else
+        {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+// New issue with the versions filled in, the user edits it on GitHub before submitting.
+static void openBugReport()
+{
+    std::string hsm;
+    {
+        std::lock_guard<std::mutex> guard(g_hsmVersionLock);
+        hsm = g_hsmVersion;
+    }
+    std::string body =
+        "**What happened**\n\n\n"
+        "**What you expected**\n\n\n"
+        "**Steps to reproduce** (operation type, document and tool units)\n\n\n"
+        "---\n"
+        "Plugin: " + pluginVersion() + "\n"
+        "Fusion: " + (app ? app->version() : std::string()) + "\n"
+        "HSMAdvisor: " + (hsm.empty() ? std::string("(not used yet in this Fusion session)") : hsm) + "\n";
+    openUrl(kRepoUrl + "/issues/new?body=" + urlEncode(body));
+}
+
+static void openIdeas()
+{
+    openUrl(kRepoUrl + "/discussions/new?category=ideas");
+}
+
 static bool g_updateOffered = false; // the automatic offer comes at most once per session
 
 static void offerUpdate(const std::string& cur, const std::string& ver, const std::string& url)
 {
     g_updateOffered = true;
-    const std::string relPage =
-        "https://github.com/UnperfektLab/HSMAdvisor-Plugin-for-Fusion-360/releases/latest";
+    const std::string relPage = kRepoUrl + "/releases/latest";
 
     std::string msg = "A new version of HSMAdvisor Plugin is available.\n\n";
     msg += "Installed: " + (cur.empty() ? std::string("(unknown)") : cur) + "\n";
@@ -1292,7 +1349,7 @@ static void offerUpdate(const std::string& cur, const std::string& ver, const st
                                        YesNoButtonType, QuestionIconType);
     if (ans != DialogYes) return;
 
-    ShellExecuteW(nullptr, L"open", utf8ToWide(url.empty() ? relPage : url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    openUrl(url.empty() ? relPage : url);
 }
 
 static void maybeOfferUpdate(const HsmOutcome& out)
@@ -1885,7 +1942,7 @@ public:
 };
 static SettingsExecuteHandler g_onSettingsExecute;
 
-// Greys out the neck limit while the holder-neck option is off; runs "Check now".
+// Greys out the neck limit while the holder-neck option is off, handles the buttons.
 class SettingsInputChangedHandler : public InputChangedEventHandler
 {
 public:
@@ -1896,6 +1953,16 @@ public:
         if (changed->id() == "opt_check_now")
         {
             startManualUpdateCheck();
+            return;
+        }
+        if (changed->id() == "opt_report_bug")
+        {
+            openBugReport();
+            return;
+        }
+        if (changed->id() == "opt_suggest_idea")
+        {
+            openIdeas();
             return;
         }
         if (changed->id() != "opt_holder_neck") return;
@@ -1951,6 +2018,22 @@ public:
         {
             checkNow->text("Check now");
             checkNow->tooltip("Checks GitHub for a newer release now.");
+        }
+
+        Ptr<GroupCommandInput> fbGroup = inputs->addGroupCommandInput("opt_grp_feedback", "Feedback");
+        Ptr<CommandInputs> f = fbGroup ? fbGroup->children() : inputs;
+        if (!f) return;
+        Ptr<BoolValueCommandInput> bug = f->addBoolValueInput("opt_report_bug", "", false, "", false);
+        if (bug)
+        {
+            bug->text("Report a bug");
+            bug->tooltip("Opens a new GitHub issue with the plugin, Fusion and HSMAdvisor versions filled in.");
+        }
+        Ptr<BoolValueCommandInput> idea = f->addBoolValueInput("opt_suggest_idea", "", false, "", false);
+        if (idea)
+        {
+            idea->text("Suggest an idea");
+            idea->tooltip("Opens the Ideas category of the GitHub Discussions.");
         }
     }
 };

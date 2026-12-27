@@ -91,6 +91,8 @@ Manage panel drop-down → **HSMAdvisor Plugin Settings**:
   are no wider than **Neck limit** (100-200 % of the shank diameter, default 105 %) to the
   stick-out.
 - **Check for updates automatically** (on by default): see **Updates** below.
+- **Report a bug** opens a new GitHub issue with the plugin, Fusion and HSMAdvisor versions
+  filled in; **Suggest an idea** opens the Ideas discussions. Both need a GitHub account.
 
 All of the plugin's settings, including the last material, machine and apply-window choices,
 are kept in `settings.txt` in the add-in folder.
